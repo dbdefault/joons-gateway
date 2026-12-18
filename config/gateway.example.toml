@@ -63,3 +63,43 @@ enabled = true
 # enabled = false
 # [modules.header_envs]
 # Authorization = "EXTERNAL_MCP_AUTH_HEADER"
+
+[[modules]]
+name = "joons-files"
+transport = "stdio"
+executable = "joons-files"
+args = ["serve"]
+target = "local"
+profile = "approval-required"
+revision = "261218"
+enabled = true
+
+[[modules]]
+name = "joons-obsidian"
+transport = "stdio"
+executable = "joons-obsidian"
+args = ["serve"]
+target = "local"
+profile = "approval-required"
+revision = "261218"
+enabled = true
+
+[[modules]]
+name = "joons-hands"
+transport = "stdio"
+executable = "joons-hands"
+args = ["serve"]
+target = "local"
+profile = "approval-required"
+revision = "261218"
+enabled = true
+
+[[modules]]
+name = "joons-phone"
+transport = "stdio"
+executable = "joons-phone"
+args = ["serve"]
+target = "local"
+profile = "approval-required"
+revision = "261218"
+enabled = true
