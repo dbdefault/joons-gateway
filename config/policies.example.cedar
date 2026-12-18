@@ -1,4 +1,4 @@
-﻿// Default JOONS Gateway Cedar policy example.
+// Default JOONS Gateway Cedar policy example.
 // Read-only tools are permitted for authenticated clients.
 permit(
   principal,

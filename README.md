@@ -1,4 +1,4 @@
-﻿# JOONS Gateway 261218 (`joons-gateway`)
+# JOONS Gateway 261218 (`joons-gateway`)
 
 JOONS 3.0 MCP Gateway — a generic, open-source Rust control plane built on the official `rmcp =3.16.0` SDK.
 

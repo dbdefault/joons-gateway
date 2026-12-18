@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "joons-gateway"
 version = "0.1.0+261218"
 edition = "2024"

@@ -1,4 +1,4 @@
-﻿# Third-Party Notices and License Obligations
+# Third-Party Notices and License Obligations
 
 JOONS Gateway 261218 (`joons-gateway`) is licensed under the MIT License (see `LICENSE`).
 This distribution links against upstream open-source crates with their own license terms, including the following copyleft / notice-bearing components:

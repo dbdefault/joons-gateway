@@ -1,4 +1,4 @@
-﻿# ADR-001: Gateway Core Selection (Option B: Native Rust `rmcp` Control Plane)
+# ADR-001: Gateway Core Selection (Option B: Native Rust `rmcp` Control Plane)
 
 - **Status:** Accepted
 - **Date:** 2026-12-18

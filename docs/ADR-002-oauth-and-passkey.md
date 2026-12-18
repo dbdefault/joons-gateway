@@ -1,4 +1,4 @@
-﻿# ADR-002: OAuth 2.1 Authorization Server Boundary & WebAuthn Passkey Architecture
+# ADR-002: OAuth 2.1 Authorization Server Boundary & WebAuthn Passkey Architecture
 
 - **Status:** Accepted
 - **Date:** 2026-12-18

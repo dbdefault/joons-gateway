@@ -37,18 +37,47 @@ fn toml_escape(p: &Path) -> String {
 }
 
 fn echo_example_bin() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let exe_name = if cfg!(windows) {
-        "joons-echo-example.exe"
-    } else {
-        "joons-echo-example"
-    };
-    manifest_dir
-        .join("examples")
-        .join("echo-mcp")
-        .join("target")
-        .join("release")
-        .join(exe_name)
+    static ECHO_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ECHO_BIN
+        .get_or_init(|| {
+            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let example_dir = manifest_dir.join("examples").join("echo-mcp");
+            let isolated_target = example_dir.join("target-test");
+            let exe_name = if cfg!(windows) {
+                "joons-echo-example.exe"
+            } else {
+                "joons-echo-example"
+            };
+            let bin_path = isolated_target.join("release").join(exe_name);
+            if !bin_path.exists() {
+                let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+                let status = std::process::Command::new(cargo)
+                    .current_dir(&example_dir)
+                    .env_remove("CARGO_TARGET_DIR")
+                    .args([
+                        "build",
+                        "--release",
+                        "--locked",
+                        "--target-dir",
+                        isolated_target
+                            .to_str()
+                            .expect("isolated target path must be valid UTF-8"),
+                    ])
+                    .status()
+                    .expect("failed to invoke cargo to build examples/echo-mcp");
+                assert!(
+                    status.success(),
+                    "failed to build examples/echo-mcp in isolated target dir: {status}"
+                );
+            }
+            assert!(
+                bin_path.exists(),
+                "echo example binary missing after build: {}",
+                bin_path.display()
+            );
+            bin_path
+        })
+        .clone()
 }
 
 #[derive(Clone, Default)]
