@@ -1,0 +1,169 @@
+{
+  "schema_version": 1,
+  "args": [
+    "serve"
+  ],
+  "contracts": [
+    {
+      "tool": "gateway.info",
+      "arguments": {},
+      "schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "commit",
+          "product",
+          "revision"
+        ]
+      }
+    },
+    {
+      "tool": "gateway.clients",
+      "arguments": {},
+      "schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "clients",
+          "allowed_callbacks"
+        ]
+      }
+    },
+    {
+      "tool": "gateway.modules",
+      "arguments": {},
+      "schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "modules"
+        ]
+      }
+    },
+    {
+      "tool": "gateway.audit",
+      "arguments": {},
+      "schema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        },
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "records",
+          "summary"
+        ]
+      }
+    },
+    {
+      "tool": "gateway.allow_callback",
+      "arguments": {},
+      "schema": {
+        "type": "object",
+        "properties": {
+          "uri": {
+            "type": "string",
+            "minLength": 1
+          },
+          "approval_ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "uri"
+        ],
+        "additionalProperties": false
+      },
+      "metadata_only": true
+    },
+    {
+      "tool": "gateway.revoke",
+      "arguments": {},
+      "schema": {
+        "type": "object",
+        "properties": {
+          "client_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "approval_ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "additionalProperties": false
+      },
+      "metadata_only": true
+    },
+    {
+      "tool": "gateway.register",
+      "arguments": {},
+      "schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "transport": {
+            "type": "string",
+            "enum": [
+              "stdio",
+              "streamable-http"
+            ]
+          },
+          "executable": {
+            "type": "string"
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "url": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "approval_ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "metadata_only": true
+    }
+  ]
+}

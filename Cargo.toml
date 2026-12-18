@@ -34,9 +34,10 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 webauthn-rs = "0.6.3"
 
+tempfile = "3"
+
 [dev-dependencies]
 assert_cmd = "2"
-tempfile = "3"
 
 [profile.dev]
 debug = 0

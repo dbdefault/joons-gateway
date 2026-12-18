@@ -37,17 +37,96 @@
     {
       "id": "gateway.allow_callback",
       "category": "Gateway/Access",
-      "description": "Allow a new OAuth callback URI after user passkey approval."
+      "description": "Allow a new OAuth callback URI after user passkey approval.",
+      "metadata_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "uri": {
+            "type": "string",
+            "minLength": 1
+          },
+          "approval_ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "uri"
+        ],
+        "additionalProperties": false
+      }
     },
     {
       "id": "gateway.revoke",
       "category": "Gateway/Access",
-      "description": "Revoke an AI client connection after user passkey approval."
+      "description": "Revoke an AI client connection after user passkey approval.",
+      "metadata_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "client_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "approval_ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "additionalProperties": false
+      }
     },
     {
       "id": "gateway.register",
       "category": "Gateway/Registry",
-      "description": "Register a verified MCP module manifest after user passkey approval."
+      "description": "Register a verified MCP module manifest after user passkey approval.",
+      "metadata_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "transport": {
+            "type": "string",
+            "enum": [
+              "stdio",
+              "streamable-http"
+            ]
+          },
+          "executable": {
+            "type": "string"
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "url": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "approval_ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      }
     }
   ]
 }

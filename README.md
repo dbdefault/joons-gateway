@@ -34,3 +34,21 @@ MIT — see [LICENSE](LICENSE).
 
 Third-party license notices (including MPL-2.0 obligations for `webauthn-rs`) are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
+
+
+## Mixed tool contracts
+
+A version 1 manifest defaults to read-only calls. Require at least one safe call.
+For each state-changing tool declare `"metadata_only": true` and an exact
+`input_schema` object. The live annotations must explicitly set readOnlyHint
+to false and destructiveHint to true. Both probes validate the full catalog
+before calling only read-only tools. Neither probe authorizes changes.
+Older checkers reject the extended manifest. Upgrade both before use.
+
+Developer requires --module and a matching contract entry with metadata_only
+set to true, the same schema in schema, empty arguments and no expected or
+output_schema field. Release records skipped mutation IDs in the receipt.
+JOONS_CONTRACT_PROBE=1 selects an isolated stdio test configuration on
+supporting servers. This does not validate a live deployment or OAuth.
+
+Run `joons-developer check --server target/release/joons-gateway --contract gateway.contract.json --module module.json` from this repository. On Windows append .exe to the server path.

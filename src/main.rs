@@ -51,7 +51,24 @@ fn init_tracing() {
 async fn run(cli: Cli) -> Result<(), GatewayError> {
     match cli.command {
         Command::Serve => {
-            let runtime = GatewayRuntime::initialize(cli.config).await?;
+            // Contract probes must never discover a live configuration or its upstreams.
+            let sandbox;
+            let config = if std::env::var("JOONS_CONTRACT_PROBE").as_deref() == Ok("1") {
+                sandbox = tempfile::tempdir()?;
+                let path = sandbox.path().join("probe.toml");
+                std::fs::write(
+                    &path,
+                    r#"[gateway]
+state_db="probe.db"
+public_base_url="http://127.0.0.1:8780"
+owner_id="owner-test"
+"#,
+                )?;
+                path
+            } else {
+                cli.config
+            };
+            let runtime = GatewayRuntime::initialize(config).await?;
             serve_stdio(runtime)
                 .await
                 .map_err(|e| GatewayError::InvalidRequest(format!("stdio server error: {e}")))?;
