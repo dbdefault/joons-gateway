@@ -11,6 +11,29 @@ use webauthn_rs::prelude::*;
 use crate::config::{OAuthSection, WebAuthnSection};
 use crate::error::GatewayError;
 
+/// Verified OAuth 2.1 caller identity extracted from a validated Bearer JWT.
+/// `subject` (`sub`) and `client_id` are kept strictly distinct and never substituted for each other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCaller {
+    pub issuer: String,
+    pub subject: String,
+    pub client_id: String,
+    pub scopes: Vec<String>,
+}
+
+impl VerifiedCaller {
+    pub fn has_scope(&self, required: &str) -> bool {
+        self.scopes.iter().any(|s| s == required)
+    }
+
+    pub fn audit_identity_tag(&self) -> String {
+        format!(
+            "iss={} sub={} client_id={}",
+            self.issuer, self.subject, self.client_id
+        )
+    }
+}
+
 /// Upstream OAuth 2.1 / OIDC Bearer JWT verifier backed by `jsonwebtoken` and external JWKS.
 pub struct OAuthVerifier {
     config: OAuthSection,
@@ -19,8 +42,11 @@ pub struct OAuthVerifier {
 
 #[derive(Debug, Deserialize)]
 struct StandardClaims {
+    iss: Option<String>,
     sub: Option<String>,
     client_id: Option<String>,
+    scope: Option<String>,
+    scp: Option<Vec<String>>,
     #[allow(dead_code)]
     exp: usize,
 }
@@ -45,7 +71,9 @@ impl OAuthVerifier {
         }
     }
 
-    pub async fn verify_bearer(&self, token: &str) -> Result<String, GatewayError> {
+    /// Verifies a Bearer JWT against the configured upstream Authorization Server JWKS.
+    /// Requires non-empty `iss`, `sub`, and `client_id` claims (never substitutes `sub` for `client_id`).
+    pub async fn verify_bearer(&self, token: &str) -> Result<VerifiedCaller, GatewayError> {
         if !self.is_enabled() {
             return Err(GatewayError::Unauthorized(
                 "OAuth verifier is not configured".to_string(),
@@ -93,10 +121,51 @@ impl OAuthVerifier {
         let data = decode::<StandardClaims>(token, &decoding_key, &validation)
             .map_err(|e| GatewayError::Unauthorized(format!("JWT verification failed: {e}")))?;
 
-        data.claims
+        let issuer = data
+            .claims
+            .iss
+            .filter(|s| !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control))
+            .ok_or_else(|| GatewayError::Unauthorized("JWT missing 'iss' claim".to_string()))?;
+        let subject = data
+            .claims
+            .sub
+            .filter(|s| !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control))
+            .ok_or_else(|| GatewayError::Unauthorized("JWT missing 'sub' claim".to_string()))?;
+        let client_id = data
+            .claims
             .client_id
-            .or(data.claims.sub)
-            .ok_or_else(|| GatewayError::Unauthorized("JWT missing client_id/sub".to_string()))
+            .filter(|s| !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control))
+            .ok_or_else(|| {
+                GatewayError::Unauthorized("JWT missing explicit 'client_id' claim".to_string())
+            })?;
+
+        if client_id == "local-admin" {
+            return Err(GatewayError::Unauthorized(
+                "Reserved client identity".into(),
+            ));
+        }
+        let mut scopes = Vec::new();
+        if let Some(scope_str) = data.claims.scope {
+            for s in scope_str.split_whitespace() {
+                if !s.is_empty() {
+                    scopes.push(s.to_string());
+                }
+            }
+        }
+        if let Some(scp_list) = data.claims.scp {
+            for s in scp_list {
+                if !s.is_empty() && !scopes.contains(&s) {
+                    scopes.push(s);
+                }
+            }
+        }
+
+        Ok(VerifiedCaller {
+            issuer,
+            subject,
+            client_id,
+            scopes,
+        })
     }
 }
 

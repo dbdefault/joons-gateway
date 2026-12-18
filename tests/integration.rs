@@ -1012,3 +1012,363 @@ enabled = true
         );
     }
 }
+
+#[tokio::test]
+async fn test_oauth_uniform_admin_identity_isolation_and_revocation() {
+    use axum::routing::get;
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+
+    // RFC 8037 Appendix A.1 test-only Ed25519 key (PKCS#8 v1 DER + matching OKP JWK `x`)
+    // Private seed: 9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60
+    // Public key x: 11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo
+    let pkcs8_der = hex::decode(
+        "302e020100300506032b657004220420\
+         9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    )
+    .unwrap();
+    let enc_key = EncodingKey::from_ed_der(&pkcs8_der);
+    let jwks_payload = json!({
+        "keys": [{
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "kid": "test-ed25519-1",
+            "use": "sig",
+            "alg": "EdDSA",
+            "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        }]
+    });
+
+    // Launch isolated local JWKS server (zero external network)
+    let jwks_app = Router::new().route(
+        "/jwks.json",
+        get({
+            let payload = jwks_payload.clone();
+            move || {
+                let p = payload.clone();
+                async move { axum::Json(p) }
+            }
+        }),
+    );
+    let jwks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jwks_addr = jwks_listener.local_addr().unwrap();
+    let jwks_task = tokio::spawn(async move {
+        axum::serve(jwks_listener, jwks_app).await.unwrap();
+    });
+
+    let issuer = format!("http://{jwks_addr}");
+    let audience = "joons-gateway-test";
+
+    let sign_jwt = |sub: Option<&str>, client_id: Option<&str>, scope: Option<&str>| -> String {
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some("test-ed25519-1".to_string());
+        let exp = (joons_gateway::store::StateStore::now_unix() + 600) as usize;
+        let mut claims = Map::new();
+        claims.insert("iss".to_string(), Value::String(issuer.clone()));
+        claims.insert("aud".to_string(), Value::String(audience.to_string()));
+        claims.insert("exp".to_string(), Value::from(exp));
+        if let Some(s) = sub {
+            claims.insert("sub".to_string(), Value::String(s.to_string()));
+        }
+        if let Some(c) = client_id {
+            claims.insert("client_id".to_string(), Value::String(c.to_string()));
+        }
+        if let Some(sc) = scope {
+            claims.insert("scope".to_string(), Value::String(sc.to_string()));
+        }
+        encode(&header, &Value::Object(claims), &enc_key).unwrap()
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("gateway.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[gateway]
+state_db = "state.db"
+public_base_url = "http://127.0.0.1:8780"
+owner_id = "owner-test"
+
+[oauth]
+issuer = "{issuer}"
+audience = "{audience}"
+jwks_uri = "http://{jwks_addr}/jwks.json"
+"#
+        ),
+    )
+    .unwrap();
+
+    let rt = GatewayRuntime::initialize(cfg_path).await.unwrap();
+    // Owner approves client-a (GPT) and client-b (Gemini) with uniform admin role.
+    // client-c is NOT approved.
+    rt.store
+        .ensure_client("client-a", "Approved AI A", "admin", "owner-approved")
+        .unwrap();
+    rt.store
+        .ensure_client("client-b", "Approved AI B", "admin", "owner-approved")
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = listener.local_addr().unwrap();
+    let gw_task = tokio::spawn(async move {
+        axum::serve(listener, build_router(Arc::clone(&rt)))
+            .await
+            .unwrap();
+    });
+    let mcp_url = format!("http://{gw_addr}/mcp");
+
+    let tok_a = sign_jwt(Some("user-test"), Some("client-a"), Some("mcp:admin"));
+    let tok_b = sign_jwt(Some("user-test"), Some("client-b"), Some("mcp:admin"));
+    let tok_a_other_user = sign_jwt(Some("user-other"), Some("client-a"), Some("mcp:admin"));
+    let tok_reserved = sign_jwt(Some("user-test"), Some("local-admin"), Some("mcp:admin"));
+    let tok_c_unapproved = sign_jwt(Some("user-test"), Some("client-c"), Some("mcp:admin"));
+    let tok_missing_cid = sign_jwt(Some("user-test"), None, Some("mcp:admin"));
+    let tok_missing_sub = sign_jwt(None, Some("client-a"), Some("mcp:admin"));
+    let tok_narrow_scope = sign_jwt(Some("user-test"), Some("client-a"), Some("mcp:read"));
+
+    let http = reqwest::Client::new();
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "test-client", "version": "1.0" }
+        }
+    });
+
+    // 1. Unapproved client-c, missing client_id (no sub fallback), missing sub, narrow scope -> all rejected
+    for (label, tok, expected_status) in [
+        (
+            "unapproved client-c",
+            &tok_c_unapproved,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "missing client_id",
+            &tok_missing_cid,
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("reserved client", &tok_reserved, StatusCode::UNAUTHORIZED),
+        ("missing sub", &tok_missing_sub, StatusCode::UNAUTHORIZED),
+        (
+            "narrow scope without mcp:admin",
+            &tok_narrow_scope,
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let resp = http
+            .post(&mcp_url)
+            .header(AUTHORIZATION, format!("Bearer {tok}"))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&init_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            expected_status,
+            "expected {expected_status} for {label}"
+        );
+    }
+
+    // 2. Approved client-a and client-b connect via Streamable HTTP with Bearer tokens
+    let connect_with_token = |tok: &str| {
+        let mut hdrs = std::collections::HashMap::new();
+        hdrs.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
+        );
+        let cfg =
+            StreamableHttpClientTransportConfig::with_uri(mcp_url.clone()).custom_headers(hdrs);
+        let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), cfg);
+        ().serve(transport)
+    };
+
+    let client_a = connect_with_token(&tok_a).await.unwrap();
+    let client_b = connect_with_token(&tok_b).await.unwrap();
+
+    // Both A and B see admin tools and can invoke them with distinct caller identities
+    let tools_a = client_a.peer().list_all_tools().await.unwrap();
+    let tools_b = client_b.peer().list_all_tools().await.unwrap();
+    assert!(tools_a.iter().any(|t| t.name == "gateway.clients"));
+    assert!(tools_b.iter().any(|t| t.name == "gateway.clients"));
+
+    let info_a = client_a
+        .peer()
+        .call_tool(CallToolRequestParams::new("gateway.info"))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    let info_b = client_b
+        .peer()
+        .call_tool(CallToolRequestParams::new("gateway.info"))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(info_a["caller_client_id"], "client-a");
+    assert_eq!(info_a["caller_subject"], "user-test");
+    assert_eq!(info_b["caller_client_id"], "client-b");
+    assert_eq!(info_b["caller_subject"], "user-test");
+
+    // 3. Cross-session hijack checks (raw HTTP initialize to capture Mcp-Session-Id for client-a)
+    let raw_init = http
+        .post(&mcp_url)
+        .header(AUTHORIZATION, format!("Bearer {tok_a}"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&init_body)
+        .send()
+        .await
+        .unwrap();
+    assert!(raw_init.status().is_success());
+    let session_a = raw_init
+        .headers()
+        .get("mcp-session-id")
+        .expect("initialize must return mcp-session-id")
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let list_body = json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}});
+    // 3a. Same user, different client (client-b) reusing client-a's session -> 403
+    let cross_client = http
+        .post(&mcp_url)
+        .header(AUTHORIZATION, format!("Bearer {tok_b}"))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &session_a)
+        .json(&list_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_client.status(), StatusCode::FORBIDDEN);
+
+    // 3b. Same client (client-a), different user (user-other) reusing client-a's session -> 403
+    let cross_user = http
+        .post(&mcp_url)
+        .header(AUTHORIZATION, format!("Bearer {tok_a_other_user}"))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Session-Id", &session_a)
+        .json(&list_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_user.status(), StatusCode::FORBIDDEN);
+
+    // 4. Cross-client approval ticket check: ticket issued for client-a cannot be used by client-b
+    let cb_args = json!({"uri": "https://a.example.invalid/cb"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let pending_a = client_a
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("gateway.allow_callback").with_arguments(cb_args.clone()),
+        )
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(pending_a["status"], "approval_pending");
+    let ticket_a = pending_a["ticket_id"].as_str().unwrap().to_string();
+
+    // Approve ticket_a via StateStore directly (simulating owner passkey approval)
+    let state_db = tmp.path().join("state.db");
+    let store = joons_gateway::store::StateStore::open(&state_db).unwrap();
+    assert!(
+        store
+            .approve_ticket(&ticket_a, "owner-test", "pk-owner")
+            .unwrap()
+    );
+
+    let mut use_ticket_args = cb_args.clone();
+    use_ticket_args.insert(
+        "approval_ticket".to_string(),
+        Value::String(ticket_a.clone()),
+    );
+
+    // Client B attempting to consume Client A's ticket -> rejected
+    assert!(
+        client_b
+            .peer()
+            .call_tool(
+                CallToolRequestParams::new("gateway.allow_callback")
+                    .with_arguments(use_ticket_args.clone())
+            )
+            .await
+            .is_err(),
+        "client-b must NOT be allowed to consume client-a's approval ticket"
+    );
+
+    // A second user in a fresh session of the same client must not consume the ticket.
+    let other = connect_with_token(&tok_a_other_user).await.unwrap();
+    assert!(
+        other
+            .peer()
+            .call_tool(
+                CallToolRequestParams::new("gateway.allow_callback")
+                    .with_arguments(use_ticket_args.clone())
+            )
+            .await
+            .is_err(),
+        "approval must remain bound to the original subject"
+    );
+
+    // Client A consuming its own ticket -> succeeds
+    let ok_a = client_a
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("gateway.allow_callback").with_arguments(use_ticket_args),
+        )
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(ok_a["allowed"], true);
+
+    // 5. Revoke client-a -> client-a immediately rejected, client-b continues working
+    assert!(store.revoke_client("client-a").unwrap());
+    let mut hdrs_check = HeaderMap::new();
+    hdrs_check.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {tok_a}")).unwrap(),
+    );
+    let revoked_a = http
+        .post(&mcp_url)
+        .headers(hdrs_check)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&init_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_a.status(), StatusCode::FORBIDDEN);
+
+    let still_ok_b = client_b
+        .peer()
+        .call_tool(CallToolRequestParams::new("gateway.clients"))
+        .await
+        .unwrap();
+    assert!(still_ok_b.is_error != Some(true));
+
+    // 6. Audit log distinguishes client-a and client-b (never collapsed into local-admin)
+    let (audit_rows, _) = store.list_audit(200).unwrap();
+    let has_a = audit_rows
+        .iter()
+        .any(|r| r.client_id == "client-a" && r.outcome == "ok");
+    let has_b = audit_rows
+        .iter()
+        .any(|r| r.client_id == "client-b" && r.outcome == "ok");
+    let has_local = audit_rows.iter().any(|r| r.client_id == "local-admin");
+    assert!(has_a, "audit_log must record client-a distinctly");
+    assert!(has_b, "audit_log must record client-b distinctly");
+    assert!(
+        !has_local,
+        "OAuth HTTP calls must NEVER fall back to local-admin"
+    );
+
+    gw_task.abort();
+    jwks_task.abort();
+}

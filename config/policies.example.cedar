@@ -1,29 +1,17 @@
-// Default JOONS Gateway Cedar policy example.
-// Read-only tools are permitted for authenticated clients.
-permit(
-  principal,
-  action == Action::"invoke",
-  resource
-) when {
-  resource.profile == "read-only"
-};
-
-// Administrative clients may inspect gateway clients and audit logs.
+// Default JOONS Gateway Cedar policy (Uniform-Admin Model).
+// All owner-approved AI clients receive the "admin" role with equal access
+// to read-only, admin-read, and approval-required tools.
+// High-risk ("approval-required") tools still require single-use owner passkey approval.
+// Unapproved, non-admin, or revoked clients are denied by default.
 permit(
   principal,
   action == Action::"invoke",
   resource
 ) when {
   principal.role == "admin" &&
-  resource.profile == "admin-read"
-};
-
-// High-risk tools require explicit passkey approval (enforced by the approval engine).
-permit(
-  principal,
-  action == Action::"invoke",
-  resource
-) when {
-  principal.role == "admin" &&
-  resource.profile == "approval-required"
+  (
+    resource.profile == "read-only" ||
+    resource.profile == "admin-read" ||
+    resource.profile == "approval-required"
+  )
 };

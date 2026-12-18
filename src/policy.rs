@@ -16,16 +16,12 @@ permit(
   action == Action::"invoke",
   resource
 ) when {
-  resource.profile == "read-only"
-};
-
-permit(
-  principal,
-  action == Action::"invoke",
-  resource
-) when {
   principal.role == "admin" &&
-  (resource.profile == "admin-read" || resource.profile == "approval-required")
+  (
+    resource.profile == "read-only" ||
+    resource.profile == "admin-read" ||
+    resource.profile == "approval-required"
+  )
 };
 "#;
 

@@ -52,7 +52,7 @@ pub fn validate_http_bind_security(
 pub fn build_router(runtime: Arc<GatewayRuntime>) -> Router {
     let rt_for_mcp = Arc::clone(&runtime);
     let mcp_service = StreamableHttpService::new(
-        move || Ok(GatewayServer::new(Arc::clone(&rt_for_mcp), "local-admin")),
+        move || Ok(GatewayServer::new_http(Arc::clone(&rt_for_mcp))),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default(),
     );
@@ -88,7 +88,7 @@ pub fn build_router(runtime: Arc<GatewayRuntime>) -> Router {
 
 async fn oauth_bearer_guard(
     State(runtime): State<Arc<GatewayRuntime>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> impl IntoResponse {
     if !runtime.oauth.is_enabled() {
@@ -111,18 +111,129 @@ async fn oauth_bearer_guard(
             .into_response();
     };
 
-    match runtime.oauth.verify_bearer(token).await {
-        Ok(_client_id) => next.run(request).await,
-        Err(err) => (
-            StatusCode::UNAUTHORIZED,
-            [(
-                header::WWW_AUTHENTICATE,
-                "Bearer error=\"invalid_token\", resource_metadata=\"/.well-known/oauth-protected-resource\"",
-            )],
+    let caller = match runtime.oauth.verify_bearer(token).await {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    header::WWW_AUTHENTICATE,
+                    "Bearer error=\"invalid_token\", resource_metadata=\"/.well-known/oauth-protected-resource\"",
+                )],
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    if !caller.has_scope("mcp:admin") {
+        let _ = runtime.store.record_audit(
+            &caller.client_id,
+            "http.mcp",
+            "local",
+            "gateway-http",
+            "denied",
+            None,
+            0,
+            &format!("missing mcp:admin scope; {}", caller.audit_identity_tag()),
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "insufficient_scope: mcp:admin required" })),
+        )
+            .into_response();
+    }
+
+    match runtime.store.get_client(&caller.client_id) {
+        Ok(Some(rec)) if !rec.revoked && rec.role == "admin" => {}
+        Ok(Some(_)) => {
+            let _ = runtime.store.record_audit(
+                &caller.client_id,
+                "http.mcp",
+                "local",
+                "gateway-http",
+                "denied",
+                None,
+                0,
+                &format!(
+                    "inactive or unauthorized client; {}",
+                    caller.audit_identity_tag()
+                ),
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "client access denied" })),
+            )
+                .into_response();
+        }
+        Ok(None) => {
+            let _ = runtime.store.record_audit(
+                &caller.client_id,
+                "http.mcp",
+                "local",
+                "gateway-http",
+                "denied",
+                None,
+                0,
+                &format!(
+                    "unapproved or unregistered client; {}",
+                    caller.audit_identity_tag()
+                ),
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "client is not approved by owner" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    }
+
+    let incoming_session_id = request
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    if let Some(ref sid) = incoming_session_id
+        && let Err(err) = runtime.verify_session_caller(sid, &caller)
+    {
+        let _ = runtime.store.record_audit(
+            &caller.client_id,
+            "http.mcp",
+            "local",
+            "gateway-http",
+            "denied",
+            None,
+            0,
+            &format!("{}; {}", err, caller.audit_identity_tag()),
+        );
+        return (
+            StatusCode::FORBIDDEN,
             Json(json!({ "error": err.to_string() })),
         )
-            .into_response(),
+            .into_response();
     }
+
+    request.extensions_mut().insert(caller.clone());
+    let response = next.run(request).await;
+
+    if incoming_session_id.is_none()
+        && let Some(new_sid) = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+    {
+        runtime.bind_session_caller(new_sid.to_string(), caller);
+    }
+
+    response
 }
 
 fn verify_owner_header(
@@ -195,7 +306,7 @@ async fn oauth_protected_resource(State(runtime): State<Arc<GatewayRuntime>>) ->
         "resource": cfg.gateway.public_base_url,
         "authorization_servers": auth_servers,
         "bearer_methods_supported": ["header"],
-        "scopes_supported": ["mcp:read", "mcp:admin"]
+        "scopes_supported": ["mcp:admin"]
     }))
 }
 

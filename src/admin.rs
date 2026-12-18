@@ -18,7 +18,7 @@ pub enum AdminCommand {
     /// Register or seed an AI client directly from the local server.
     AddClient {
         client_id: String,
-        #[arg(long, default_value = "standard")]
+        #[arg(long, default_value = "admin")]
         role: String,
         #[arg(long, default_value = "pre-registered")]
         mode: String,

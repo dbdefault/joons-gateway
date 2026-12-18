@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -13,7 +14,7 @@ use serde_json::{Map, Value, json};
 use tracing::debug;
 
 use crate::approval::ApprovalManager;
-use crate::auth::{OAuthVerifier, PasskeyService};
+use crate::auth::{OAuthVerifier, PasskeyService, VerifiedCaller};
 use crate::config::{LiveConfig, ModuleConfig};
 use crate::error::GatewayError;
 use crate::policy::PolicyEngine;
@@ -30,6 +31,7 @@ pub struct GatewayRuntime {
     pub approvals: ApprovalManager,
     pub registry: Arc<ModuleRegistry>,
     pub peers: Mutex<Vec<Peer<RoleServer>>>,
+    pub session_callers: Mutex<HashMap<String, VerifiedCaller>>,
     pub started_at: Instant,
 }
 
@@ -57,8 +59,38 @@ impl GatewayRuntime {
             approvals,
             registry,
             peers: Mutex::new(Vec::new()),
+            session_callers: Mutex::new(HashMap::new()),
             started_at: Instant::now(),
         }))
+    }
+
+    pub fn bind_session_caller(&self, session_id: String, caller: VerifiedCaller) {
+        if let Ok(mut guard) = self.session_callers.lock() {
+            guard.entry(session_id).or_insert(caller);
+        }
+    }
+
+    pub fn verify_session_caller(
+        &self,
+        session_id: &str,
+        caller: &VerifiedCaller,
+    ) -> Result<(), GatewayError> {
+        let guard = self
+            .session_callers
+            .lock()
+            .map_err(|_| GatewayError::Unauthorized("session table lock poisoned".into()))?;
+        let bound = guard
+            .get(session_id)
+            .ok_or_else(|| GatewayError::Unauthorized("Unknown MCP session".into()))?;
+        if bound.issuer != caller.issuer
+            || bound.subject != caller.subject
+            || bound.client_id != caller.client_id
+        {
+            return Err(GatewayError::Unauthorized(
+                "MCP session principal mismatch (cross-session access denied)".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn register_peer(&self, peer: Peer<RoleServer>) {
@@ -104,17 +136,80 @@ impl GatewayRuntime {
 #[derive(Clone)]
 pub struct GatewayServer {
     runtime: Arc<GatewayRuntime>,
-    client_id: String,
+    fallback_client_id: Option<String>,
 }
 
 impl GatewayServer {
     pub fn new(runtime: Arc<GatewayRuntime>, client_id: impl Into<String>) -> Self {
         Self {
             runtime,
-            client_id: client_id.into(),
+            fallback_client_id: Some(client_id.into()),
         }
     }
 
+    pub fn new_http(runtime: Arc<GatewayRuntime>) -> Self {
+        let fallback_client_id = if runtime.oauth.is_enabled() {
+            None
+        } else {
+            Some("local-admin".to_string())
+        };
+        Self {
+            runtime,
+            fallback_client_id,
+        }
+    }
+
+    fn resolve_caller(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<VerifiedCaller, ErrorData> {
+        if let Some(parts) = context.extensions.get::<axum::http::request::Parts>()
+            && let Some(caller) = parts.extensions.get::<VerifiedCaller>()
+        {
+            return Ok(caller.clone());
+        }
+        if self.runtime.oauth.is_enabled() {
+            return Err(ErrorData::invalid_request(
+                "missing verified OAuth caller identity",
+                None,
+            ));
+        }
+        let cid = self
+            .fallback_client_id
+            .clone()
+            .ok_or_else(|| ErrorData::invalid_request("missing caller identity", None))?;
+        Ok(VerifiedCaller {
+            issuer: "local".to_string(),
+            subject: cid.clone(),
+            client_id: cid,
+            scopes: vec!["mcp:admin".to_string()],
+        })
+    }
+
+    fn authorize_client_record(
+        &self,
+        caller: &VerifiedCaller,
+    ) -> Result<crate::store::ClientRecord, ErrorData> {
+        if self.runtime.oauth.is_enabled() && !caller.has_scope("mcp:admin") {
+            return Err(ErrorData::invalid_request(
+                "missing required 'mcp:admin' scope",
+                None,
+            ));
+        }
+        let client = self
+            .runtime
+            .store
+            .get_client(&caller.client_id)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
+            .ok_or_else(|| ErrorData::invalid_request("unapproved or unregistered client", None))?;
+        if client.revoked {
+            return Err(ErrorData::invalid_request(
+                "client connection has been revoked",
+                None,
+            ));
+        }
+        Ok(client)
+    }
     fn builtin_tools(&self) -> Vec<Tool> {
         let mut tools = vec![
             make_tool(
@@ -289,38 +384,44 @@ impl GatewayServer {
         tool_name: &str,
         args_map: Map<String, Value>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.invoke_inner(tool_name, args_map).await
+        let cid = self
+            .fallback_client_id
+            .clone()
+            .unwrap_or_else(|| "local-admin".to_string());
+        let caller = VerifiedCaller {
+            issuer: "local-test".to_string(),
+            subject: cid.clone(),
+            client_id: cid,
+            scopes: vec!["mcp:admin".to_string()],
+        };
+        self.invoke_inner(&caller, tool_name, args_map).await
     }
 
     async fn invoke_inner(
         &self,
+        caller: &VerifiedCaller,
         tool_name: &str,
         mut args_map: Map<String, Value>,
     ) -> Result<CallToolResult, ErrorData> {
         let start = Instant::now();
+        let id_tag = caller.audit_identity_tag();
 
-        let client = self
-            .runtime
-            .store
-            .get_client(&self.client_id)
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
-            .ok_or_else(|| ErrorData::invalid_request("unregistered client", None))?;
-        if client.revoked {
-            let _ = self.runtime.store.record_audit(
-                &self.client_id,
-                tool_name,
-                "local",
-                "gateway",
-                "denied",
-                None,
-                start.elapsed().as_millis() as i64,
-                "client revoked",
-            );
-            return Err(ErrorData::invalid_request(
-                "client connection has been revoked",
-                None,
-            ));
-        }
+        let client = match self.authorize_client_record(caller) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = self.runtime.store.record_audit(
+                    &caller.client_id,
+                    tool_name,
+                    "local",
+                    "gateway",
+                    "denied",
+                    None,
+                    start.elapsed().as_millis() as i64,
+                    &format!("{}; {}", err.message, id_tag),
+                );
+                return Err(err);
+            }
+        };
 
         if tool_name == "menu.call" && self.runtime.config.snapshot().gateway.expose_menu_compat {
             let target_name = args_map
@@ -339,24 +440,24 @@ impl GatewayServer {
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            return Box::pin(self.invoke_inner(&target_name, inner_args)).await;
+            return Box::pin(self.invoke_inner(caller, &target_name, inner_args)).await;
         }
 
         let (module_name, target, profile, revision) = self.resolve_profile(tool_name);
         let policy = self.runtime.policy.load();
         let allowed = policy
-            .is_allowed(&self.client_id, &client.role, tool_name, &profile)
+            .is_allowed(&caller.client_id, &client.role, tool_name, &profile)
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         if !allowed {
             let _ = self.runtime.store.record_audit(
-                &self.client_id,
+                &caller.client_id,
                 tool_name,
                 &target,
                 &module_name,
                 "denied",
                 None,
                 start.elapsed().as_millis() as i64,
-                "cedar policy denied",
+                &format!("cedar policy denied; {id_tag}"),
             );
             return Err(ErrorData::invalid_request(
                 format!("policy denied invocation of '{tool_name}'"),
@@ -370,13 +471,13 @@ impl GatewayServer {
 
         if profile == "approval-required" {
             let cfg = self.runtime.config.snapshot();
-            let args_for_hash = Value::Object(args_map.clone());
+            let args_for_hash = serde_json::json!({"issuer": caller.issuer, "subject": caller.subject, "arguments": args_map});
             match self
                 .runtime
                 .approvals
                 .enforce_or_issue(
                     supplied_ticket.as_deref(),
-                    &self.client_id,
+                    &caller.client_id,
                     &cfg.gateway.owner_id,
                     tool_name,
                     &target,
@@ -391,14 +492,14 @@ impl GatewayServer {
             {
                 Ok(Some(pending)) => {
                     let _ = self.runtime.store.record_audit(
-                        &self.client_id,
+                        &caller.client_id,
                         tool_name,
                         &target,
                         &module_name,
                         "approval_pending",
                         Some(&pending.ticket_id),
                         start.elapsed().as_millis() as i64,
-                        "async approval ticket issued",
+                        &format!("async approval ticket issued; {id_tag}"),
                     );
                     let val = serde_json::to_value(pending)
                         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
@@ -407,14 +508,14 @@ impl GatewayServer {
                 Ok(None) => {}
                 Err(GatewayError::ApprovalRejected(reason)) => {
                     let _ = self.runtime.store.record_audit(
-                        &self.client_id,
+                        &caller.client_id,
                         tool_name,
                         &target,
                         &module_name,
                         "denied",
                         supplied_ticket.as_deref(),
                         start.elapsed().as_millis() as i64,
-                        &reason,
+                        &format!("{reason}; {id_tag}"),
                     );
                     return Err(ErrorData::invalid_request(reason, None));
                 }
@@ -435,6 +536,8 @@ impl GatewayServer {
                     "commit": BUILD_COMMIT,
                     "uptime_secs": self.runtime.started_at.elapsed().as_secs(),
                     "oauth_mode": self.runtime.oauth.mode_label(),
+                    "caller_client_id": caller.client_id,
+                    "caller_subject": caller.subject,
                     "policy_revision": policy.revision(),
                     "modules_configured": reg.statuses.len(),
                     "modules_running": running_modules,
@@ -486,7 +589,7 @@ impl GatewayServer {
                     .ok_or_else(|| ErrorData::invalid_params("missing 'uri'", None))?;
                 self.runtime
                     .store
-                    .allow_callback(uri, &self.client_id)
+                    .allow_callback(uri, &caller.client_id)
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
                 Ok(CallToolResult::structured(json!({
                     "allowed": true,
@@ -588,18 +691,25 @@ impl GatewayServer {
             }
             "menu.list" if self.runtime.config.snapshot().gateway.expose_menu_compat => {
                 let reg = self.runtime.registry.snapshot();
-                let items: Vec<Value> = reg
-                    .tool_routes
-                    .values()
-                    .map(|r| {
-                        json!({
+                let mut items = Vec::new();
+                for r in reg.tool_routes.values() {
+                    if policy
+                        .is_allowed(
+                            &caller.client_id,
+                            &client.role,
+                            r.tool.name.as_ref(),
+                            &r.profile,
+                        )
+                        .unwrap_or(false)
+                    {
+                        items.push(json!({
                             "name": r.tool.name,
                             "module": r.module_name,
                             "profile": r.profile,
                             "description": r.tool.description
-                        })
-                    })
-                    .collect();
+                        }));
+                    }
+                }
                 Ok(CallToolResult::structured(json!({ "tools": items })))
             }
             "menu.get" if self.runtime.config.snapshot().gateway.expose_menu_compat => {
@@ -611,6 +721,15 @@ impl GatewayServer {
                 let route = reg.tool_routes.get(name).ok_or_else(|| {
                     ErrorData::invalid_params(format!("unknown tool '{name}'"), None)
                 })?;
+                let target_allowed = policy
+                    .is_allowed(&caller.client_id, &client.role, name, &route.profile)
+                    .unwrap_or(false);
+                if !target_allowed {
+                    return Err(ErrorData::invalid_request(
+                        format!("policy denied inspection of '{name}'"),
+                        None,
+                    ));
+                }
                 let val = serde_json::to_value(&route.tool)
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
                 Ok(CallToolResult::structured(val))
@@ -631,11 +750,11 @@ impl GatewayServer {
 
         let outcome = if result.is_ok() { "ok" } else { "error" };
         let detail = match &result {
-            Ok(_) => "completed".to_string(),
-            Err(e) => e.message.to_string(),
+            Ok(_) => format!("completed; {id_tag}"),
+            Err(e) => format!("{}; {id_tag}", e.message),
         };
         let _ = self.runtime.store.record_audit(
-            &self.client_id,
+            &caller.client_id,
             tool_name,
             &target,
             &module_name,
@@ -665,13 +784,42 @@ impl ServerHandler for GatewayServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let caller = self.resolve_caller(&context)?;
+        let client = self.authorize_client_record(&caller)?;
+        let policy = self.runtime.policy.load();
+
         self.runtime.register_peer(context.peer.clone());
-        let mut all = self.builtin_tools();
+
+        let mut allowed_tools = Vec::new();
+        for tool in self.builtin_tools() {
+            let (_, _, profile, _) = self.resolve_profile(tool.name.as_ref());
+            if policy
+                .is_allowed(
+                    &caller.client_id,
+                    &client.role,
+                    tool.name.as_ref(),
+                    &profile,
+                )
+                .unwrap_or(false)
+            {
+                allowed_tools.push(tool);
+            }
+        }
         let reg = self.runtime.registry.snapshot();
         for route in reg.tool_routes.values() {
-            all.push(route.tool.clone());
+            if policy
+                .is_allowed(
+                    &caller.client_id,
+                    &client.role,
+                    route.tool.name.as_ref(),
+                    &route.profile,
+                )
+                .unwrap_or(false)
+            {
+                allowed_tools.push(route.tool.clone());
+            }
         }
-        Ok(ListToolsResult::with_all_items(all))
+        Ok(ListToolsResult::with_all_items(allowed_tools))
     }
 
     async fn call_tool(
@@ -679,10 +827,11 @@ impl ServerHandler for GatewayServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let caller = self.resolve_caller(&context)?;
         self.runtime.register_peer(context.peer.clone());
         let name = request.name.to_string();
         let args_map = request.arguments.unwrap_or_default();
-        let res = self.invoke_inner(&name, args_map).await?;
+        let res = self.invoke_inner(&caller, &name, args_map).await?;
         Ok(res.into())
     }
 }

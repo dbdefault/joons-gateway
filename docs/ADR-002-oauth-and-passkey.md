@@ -45,3 +45,13 @@
 - Plaintext admin tokens are NEVER stored in TOML config files; only SHA-256 digests (`owner_token_sha256` or `JOONS_OWNER_TOKEN_SHA256`) are configured.
 - External Streamable HTTP MCP authentication headers are configured via `[modules.header_envs]` (mapping header name -> environment variable name) so raw tokens never appear in TOML, logs, or Git repositories.
 
+## 4. Uniform-Admin Policy for Owner-Approved AI Clients (Owner Decision, 2026-12-18)
+
+- All AI clients explicitly approved by the owner (e.g., GPT, Gemini, Muse, Copilot, AWS Quick, and future approved clients) receive the identical Gateway `admin` role and `mcp:admin` scope with no tiered tool access differentiation.
+- Unapproved, unregistered, revoked, or authentication-failed clients are strictly rejected (no admin default).
+- Individual caller identity (`issuer`, `subject`, `client_id`) is strictly separated on every HTTP request (`sub` is never substituted for `client_id`), bound to MCP sessions (`Mcp-Session-Id`), bound to single-use approval tickets, enforced on per-client revocation, and recorded distinctly in SQLite `audit_log`.
+- High-risk operations (`approval-required`) continue to require single-use owner passkey approval regardless of the `admin` role.
+
+## Approval identity boundary
+
+The approval digest covers a structured object containing issuer, subject and arguments. Client ID and owner ID remain separate required bindings. Tickets generated with the previous digest require fresh approval. A new session under another subject cannot consume a ticket for the same client. The local-admin identity is reserved for local use.
