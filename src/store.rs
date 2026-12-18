@@ -438,6 +438,7 @@ impl StateStore {
         Ok(changed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_audit(
         &self,
         client_id: &str,
