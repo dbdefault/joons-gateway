@@ -7,13 +7,13 @@ JOONS 3.0 MCP Gateway — a generic, open-source Rust control plane built on the
 - **Zero-code module registration:** Connect verified JOONS 3.0 modules and upstream stdio MCP servers via TOML configuration without modifying Gateway Rust code.
 - **Fault isolation & hot-reload:** File-watching (`notify`) and lock-free snapshot swaps (`arc-swap`) isolate individual module failures and support zero-downtime module updates.
 - **Declarative authorization:** `cedar-policy` per-client access control.
-- **Asynchronous passkey approval:** High-risk calls return an approval ticket immediately (no 120-second held HTTP connections). Approvals are bound to client ID, tool name, target, canonical argument SHA-256, and module revision, with a 120-second TTL and single-use execution.
+- **Owner approval:** Each sensitive action requires a new owner password confirmation through the trusted owner service. Tickets expire after 120 seconds by default.
 - **Minimal management surface:** Exposes exactly 7 `gateway.*` MCP tools (`gateway.info`, `gateway.clients`, `gateway.modules`, `gateway.audit`, `gateway.allow_callback`, `gateway.revoke`, `gateway.register`), optional `menu.list`/`menu.get`/`menu.call` compatibility mode, and no `menu.search`.
 - **Local recovery CLI:** Server-local administrative CLI operates directly against the SQLite state store even if OAuth or HTTP is unavailable.
 
 ## Architecture Decisions
 
-See [docs/ADR-001-gateway-core.md](docs/ADR-001-gateway-core.md) and [docs/ADR-002-oauth-and-passkey.md](docs/ADR-002-oauth-and-passkey.md) for the official source evaluation of `agentgateway` and selection of the native `rmcp` architecture.
+See [docs/ADR-001-gateway-core.md](docs/ADR-001-gateway-core.md) and [docs/ADR-002-oauth-and-password.md](docs/ADR-002-oauth-and-password.md) for the official source evaluation of `agentgateway` and selection of the native `rmcp` architecture.
 
 ## Quick Start
 
@@ -32,7 +32,7 @@ joons-gateway --config config/gateway.example.toml serve-http --listen 127.0.0.1
 
 MIT — see [LICENSE](LICENSE).
 
-Third-party license notices (including MPL-2.0 obligations for `webauthn-rs`) are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Third-party license notices are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 
 

@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use tracing::debug;
 
 use crate::approval::ApprovalManager;
-use crate::auth::{OAuthVerifier, PasskeyService, VerifiedCaller};
+use crate::auth::{OAuthVerifier, VerifiedCaller};
 use crate::config::{LiveConfig, ModuleConfig};
 use crate::error::GatewayError;
 use crate::policy::PolicyEngine;
@@ -27,7 +27,6 @@ pub struct GatewayRuntime {
     pub store: Arc<StateStore>,
     pub policy: ArcSwap<PolicyEngine>,
     pub oauth: OAuthVerifier,
-    pub passkeys: PasskeyService,
     pub approvals: ApprovalManager,
     pub registry: Arc<ModuleRegistry>,
     pub peers: Mutex<Vec<Peer<RoleServer>>>,
@@ -45,7 +44,6 @@ impl GatewayRuntime {
         let policy =
             ArcSwap::from_pointee(PolicyEngine::load(snap.gateway.policy_file.as_deref())?);
         let oauth = OAuthVerifier::new(snap.oauth.clone());
-        let passkeys = PasskeyService::new(&snap.webauthn)?;
         let approvals = ApprovalManager::new(Arc::clone(&store));
         let registry = Arc::new(ModuleRegistry::new());
         let _ = registry.sync_modules(&snap.modules).await;
@@ -55,7 +53,6 @@ impl GatewayRuntime {
             store,
             policy,
             oauth,
-            passkeys,
             approvals,
             registry,
             peers: Mutex::new(Vec::new()),
@@ -248,7 +245,7 @@ impl GatewayServer {
             ),
             make_tool(
                 "gateway.allow_callback",
-                "Allow a new OAuth callback URI after user passkey approval.",
+                "Allow a new OAuth callback URI after user password approval.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -263,7 +260,7 @@ impl GatewayServer {
             ),
             make_tool(
                 "gateway.revoke",
-                "Revoke an AI client connection after user passkey approval.",
+                "Revoke an AI client connection after user password approval.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -278,7 +275,7 @@ impl GatewayServer {
             ),
             make_tool(
                 "gateway.register",
-                "Register a verified MCP module manifest after user passkey approval.",
+                "Register a verified MCP module manifest after user password approval.",
                 json!({
                     "type": "object",
                     "properties": {

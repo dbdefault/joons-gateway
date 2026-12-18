@@ -12,7 +12,6 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use serde_json::json;
 use tracing::info;
 use url::Url;
-use webauthn_rs::prelude::{Passkey, PublicKeyCredential, RegisterPublicKeyCredential};
 
 use crate::auth::verify_owner_token_str;
 use crate::error::GatewayError;
@@ -71,16 +70,10 @@ pub fn build_router(runtime: Arc<GatewayRuntime>) -> Router {
             "/.well-known/oauth-protected-resource",
             get(oauth_protected_resource),
         )
-        .route("/passkey/register/start", post(passkey_register_start))
-        .route("/passkey/register/finish", post(passkey_register_finish))
         .route("/approvals/{ticket_id}", get(get_approval_status))
         .route(
-            "/approvals/{ticket_id}/passkey/start",
-            post(approval_passkey_start),
-        )
-        .route(
-            "/approvals/{ticket_id}/passkey/finish",
-            post(approval_passkey_finish),
+            "/approvals/{ticket_id}/approve",
+            post(approve_from_owner_service),
         )
         .merge(protected_mcp)
         .with_state(runtime)
@@ -329,212 +322,43 @@ async fn get_approval_status(
     }
 }
 
-fn load_owner_passkeys(
-    runtime: &GatewayRuntime,
-    owner_id: &str,
-) -> Result<Vec<Passkey>, GatewayError> {
-    let raw_list = runtime.store.list_passkeys_for_owner(owner_id)?;
-    raw_list
-        .into_iter()
-        .map(|s| {
-            serde_json::from_str::<Passkey>(&s)
-                .map_err(|e| GatewayError::Storage(format!("corrupt passkey record: {e}")))
-        })
-        .collect()
-}
-
-async fn passkey_register_start(
-    State(runtime): State<Arc<GatewayRuntime>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let owner_id = match verify_owner_header(&runtime, &headers, "passkey.register_start") {
-        Ok(id) => id,
-        Err(resp) => return resp.into_response(),
-    };
-    let existing = match load_owner_passkeys(&runtime, &owner_id) {
-        Ok(list) => list,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": err.to_string() })),
-            )
-                .into_response();
-        }
-    };
-    match runtime.passkeys.start_registration(&owner_id, &existing) {
-        Ok(ccr) => (StatusCode::OK, Json(json!(ccr))).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-async fn passkey_register_finish(
-    State(runtime): State<Arc<GatewayRuntime>>,
-    headers: HeaderMap,
-    Json(reg): Json<RegisterPublicKeyCredential>,
-) -> impl IntoResponse {
-    let owner_id = match verify_owner_header(&runtime, &headers, "passkey.register_finish") {
-        Ok(id) => id,
-        Err(resp) => return resp.into_response(),
-    };
-    match runtime.passkeys.finish_registration(&owner_id, &reg) {
-        Ok(passkey) => {
-            let cred_id = hex::encode(passkey.cred_id());
-            let json_str = match serde_json::to_string(&passkey) {
-                Ok(s) => s,
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": e.to_string() })),
-                    )
-                        .into_response();
-                }
-            };
-            if let Err(err) = runtime.store.save_passkey(&cred_id, &owner_id, &json_str) {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": err.to_string() })),
-                )
-                    .into_response();
-            }
-            let _ = runtime.store.record_audit(
-                &owner_id,
-                "passkey.register_finish",
-                "local",
-                "gateway-http",
-                "ok",
-                None,
-                0,
-                &format!("registered credential_id={cred_id}"),
-            );
-            (
-                StatusCode::OK,
-                Json(json!({ "registered": true, "credential_id": cred_id })),
-            )
-                .into_response()
-        }
-        Err(err) => (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-async fn approval_passkey_start(
+// Private endpoint. The owner service verifies a fresh password for this ticket.
+// Never expose this route or its service credential through a public proxy.
+async fn approve_from_owner_service(
     State(runtime): State<Arc<GatewayRuntime>>,
     Path(ticket_id): Path<String>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    let rec = match runtime.store.get_approval(&ticket_id) {
-        Ok(Some(r)) if r.status == "pending" => r,
-        Ok(Some(_)) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({ "error": "ticket is not pending" })),
-            )
-                .into_response();
-        }
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "ticket not found" })),
-            )
-                .into_response();
-        }
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": err.to_string() })),
-            )
-                .into_response();
-        }
+    let owner = match verify_owner_header(&runtime, &headers, "owner.approve") {
+        Ok(owner) => owner,
+        Err(r) => return r.into_response(),
     };
-    let passkeys = match load_owner_passkeys(&runtime, &rec.owner_id) {
-        Ok(list) => list,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": err.to_string() })),
-            )
-                .into_response();
-        }
+    let ok = match runtime
+        .store
+        .approve_ticket(&ticket_id, &owner, "owner-password")
+    {
+        Ok(ok) => ok,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    match runtime.passkeys.start_approval_auth(&ticket_id, &passkeys) {
-        Ok(rcr) => (StatusCode::OK, Json(json!(rcr))).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-async fn approval_passkey_finish(
-    State(runtime): State<Arc<GatewayRuntime>>,
-    Path(ticket_id): Path<String>,
-    Json(auth): Json<PublicKeyCredential>,
-) -> impl IntoResponse {
-    let rec = match runtime.store.get_approval(&ticket_id) {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "ticket not found" })),
-            )
-                .into_response();
-        }
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": err.to_string() })),
-            )
-                .into_response();
-        }
-    };
-    match runtime.passkeys.finish_approval_auth(&ticket_id, &auth) {
-        Ok(cred_id) => {
-            match runtime
-                .store
-                .approve_ticket(&ticket_id, &rec.owner_id, &cred_id)
-            {
-                Ok(true) => {
-                    let _ = runtime.store.record_audit(
-                        &rec.owner_id,
-                        "passkey.approve_ticket",
-                        &rec.target,
-                        "gateway-http",
-                        "ok",
-                        Some(&ticket_id),
-                        0,
-                        &format!("approved via passkey_id={cred_id}"),
-                    );
-                    (
-                    StatusCode::OK,
-                    Json(json!({ "ticket_id": ticket_id, "approved": true, "passkey_id": cred_id })),
-                )
-                    .into_response()
-                }
-                Ok(false) => (
-                    StatusCode::CONFLICT,
-                    Json(json!({ "error": "ticket expired or already processed" })),
-                )
-                    .into_response(),
-                Err(err) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": err.to_string() })),
-                )
-                    .into_response(),
-            }
-        }
-        Err(err) => (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    let _ = runtime.store.record_audit(
+        &owner,
+        "owner.approve",
+        "local",
+        "gateway-http",
+        if ok { "ok" } else { "denied" },
+        Some(&ticket_id),
+        0,
+        "owner service decision",
+    );
+    (
+        if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::CONFLICT
+        },
+        Json(json!({"approved":ok})),
+    )
+        .into_response()
 }
 
 pub async fn serve_http(

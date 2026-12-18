@@ -17,8 +17,6 @@ pub struct GatewayFileConfig {
     #[serde(default)]
     pub oauth: OAuthSection,
     #[serde(default)]
-    pub webauthn: WebAuthnSection,
-    #[serde(default)]
     pub ntfy: NtfySection,
     #[serde(default)]
     pub modules: Vec<ModuleConfig>,
@@ -82,31 +80,6 @@ pub struct OAuthSection {
     pub audience: String,
     #[serde(default)]
     pub jwks_uri: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WebAuthnSection {
-    #[serde(default = "default_rp_id")]
-    pub rp_id: String,
-    #[serde(default = "default_rp_origin")]
-    pub rp_origin: String,
-}
-
-impl Default for WebAuthnSection {
-    fn default() -> Self {
-        Self {
-            rp_id: default_rp_id(),
-            rp_origin: default_rp_origin(),
-        }
-    }
-}
-
-fn default_rp_id() -> String {
-    "localhost".to_string()
-}
-
-fn default_rp_origin() -> String {
-    "http://localhost:8780".to_string()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

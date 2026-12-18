@@ -37,7 +37,7 @@
     {
       "id": "gateway.allow_callback",
       "category": "Gateway/Access",
-      "description": "Allow a new OAuth callback URI after user passkey approval.",
+      "description": "Allow a new OAuth callback URI after user password approval.",
       "metadata_only": true,
       "input_schema": {
         "type": "object",
@@ -59,7 +59,7 @@
     {
       "id": "gateway.revoke",
       "category": "Gateway/Access",
-      "description": "Revoke an AI client connection after user passkey approval.",
+      "description": "Revoke an AI client connection after user password approval.",
       "metadata_only": true,
       "input_schema": {
         "type": "object",
@@ -81,7 +81,7 @@
     {
       "id": "gateway.register",
       "category": "Gateway/Registry",
-      "description": "Register a verified MCP module manifest after user passkey approval.",
+      "description": "Register a verified MCP module manifest after user password approval.",
       "metadata_only": true,
       "input_schema": {
         "type": "object",

@@ -17,10 +17,6 @@ issuer = ""
 audience = "joons-gateway"
 jwks_uri = ""
 
-[webauthn]
-rp_id = "localhost"
-rp_origin = "http://localhost:8780"
-
 [ntfy]
 # Optional self-hosted ntfy server for async approval push notifications.
 server_url = ""

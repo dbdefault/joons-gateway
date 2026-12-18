@@ -196,7 +196,7 @@ owner_id = "owner-test"
 }
 
 #[tokio::test]
-async fn test_passkey_registration_requires_owner_auth() {
+async fn test_owner_password_service_requires_private_credential() {
     let tmp = TempDir::new().unwrap();
     let cfg_path = tmp.path().join("gateway.toml");
     let owner_secret = "super-secret-owner-token-261218";
@@ -212,9 +212,6 @@ public_base_url = "http://127.0.0.1:8780"
 owner_id = "owner-test"
 owner_token_sha256 = "{owner_hash}"
 
-[webauthn]
-rp_id = "localhost"
-rp_origin = "http://localhost:8780"
 "#
         ),
     )
@@ -229,7 +226,38 @@ rp_origin = "http://localhost:8780"
     });
 
     let client = reqwest::Client::new();
-    let url = format!("http://{addr}/passkey/register/start");
+    let url = format!("http://{addr}/approvals/test-ticket/approve");
+    assert_eq!(
+        client
+            .post(format!("http://{addr}/passkey/register/start"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    rt.store
+        .create_approval(&joons_gateway::store::ApprovalRecord {
+            ticket_id: "test-ticket".into(),
+            client_id: "test".into(),
+            owner_id: "owner-test".into(),
+            tool_name: "test.write".into(),
+            target: "local".into(),
+            args_sha256: "args".into(),
+            module_revision: "1".into(),
+            policy_revision: "1".into(),
+            status: "pending".into(),
+            created_at: now,
+            expires_at: now + 120,
+            approved_at: None,
+            consumed_at: None,
+            passkey_id: None,
+        })
+        .unwrap();
 
     let r1 = client.post(&url).send().await.unwrap();
     assert_eq!(r1.status(), StatusCode::UNAUTHORIZED);
@@ -250,7 +278,17 @@ rp_origin = "http://localhost:8780"
         .unwrap();
     assert_eq!(r3.status(), StatusCode::OK);
     let body: Value = r3.json().await.unwrap();
-    assert!(body["publicKey"]["challenge"].is_string());
+    assert_eq!(body["approved"], true);
+    assert_eq!(
+        client
+            .post(&url)
+            .header("X-JOONS-Owner-Token", owner_secret)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
 
     server_task.abort();
 }
@@ -343,7 +381,7 @@ enabled = true
             ticket_id: ticket_id.clone(),
             owner_id: "intruder".to_string(),
             owner_token_file: Some(token_file.clone()),
-            passkey_id: "cli".to_string(),
+            approval_method: "cli".to_string(),
         },
     );
     assert!(bad_owner.is_err());
@@ -356,7 +394,7 @@ enabled = true
             ticket_id: ticket_id.clone(),
             owner_id: "owner-test".to_string(),
             owner_token_file: Some(bad_token_file),
-            passkey_id: "cli".to_string(),
+            approval_method: "cli".to_string(),
         },
     );
     assert!(bad_token.is_err());
@@ -368,7 +406,7 @@ enabled = true
             ticket_id: ticket_id.clone(),
             owner_id: "owner-test".to_string(),
             owner_token_file: Some(token_file.clone()),
-            passkey_id: "owner-verified-cli".to_string(),
+            approval_method: "owner-verified-cli".to_string(),
         },
     )
     .unwrap();
@@ -1275,7 +1313,7 @@ jwks_uri = "http://{jwks_addr}/jwks.json"
     assert_eq!(pending_a["status"], "approval_pending");
     let ticket_a = pending_a["ticket_id"].as_str().unwrap().to_string();
 
-    // Approve ticket_a via StateStore directly (simulating owner passkey approval)
+    // Approve ticket_a via StateStore directly (simulating owner password approval)
     let state_db = tmp.path().join("state.db");
     let store = joons_gateway::store::StateStore::open(&state_db).unwrap();
     assert!(

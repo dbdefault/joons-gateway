@@ -1,15 +1,8 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
-
+use crate::config::OAuthSection;
+use crate::error::GatewayError;
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::Deserialize;
-use url::Url;
-use uuid::Uuid;
-use webauthn_rs::prelude::*;
-
-use crate::config::{OAuthSection, WebAuthnSection};
-use crate::error::GatewayError;
 
 /// Verified OAuth 2.1 caller identity extracted from a validated Bearer JWT.
 /// `subject` (`sub`) and `client_id` are kept strictly distinct and never substituted for each other.
@@ -166,122 +159,6 @@ impl OAuthVerifier {
             client_id,
             scopes,
         })
-    }
-}
-
-/// Server-side WebAuthn / FIDO2 passkey coordinator backed by upstream `webauthn-rs`.
-pub struct PasskeyService {
-    webauthn: Webauthn,
-    reg_states: Mutex<HashMap<String, PasskeyRegistration>>,
-    auth_states: Mutex<HashMap<String, PasskeyAuthentication>>,
-}
-
-impl PasskeyService {
-    pub fn new(cfg: &WebAuthnSection) -> Result<Self, GatewayError> {
-        let origin = Url::parse(&cfg.rp_origin).map_err(|e| {
-            GatewayError::Config(format!(
-                "invalid webauthn.rp_origin '{}': {e}",
-                cfg.rp_origin
-            ))
-        })?;
-        let webauthn = WebauthnBuilder::new(&cfg.rp_id, &origin)
-            .map_err(|e| GatewayError::Config(format!("webauthn builder error: {e}")))?
-            .rp_name("JOONS 3.0 Gateway")
-            .build()
-            .map_err(|e| GatewayError::Config(format!("webauthn build error: {e}")))?;
-        Ok(Self {
-            webauthn,
-            reg_states: Mutex::new(HashMap::new()),
-            auth_states: Mutex::new(HashMap::new()),
-        })
-    }
-
-    pub fn start_registration(
-        &self,
-        owner_id: &str,
-        existing_passkeys: &[Passkey],
-    ) -> Result<CreationChallengeResponse, GatewayError> {
-        let user_uuid = Uuid::new_v4();
-        let exclude: Vec<CredentialID> = existing_passkeys
-            .iter()
-            .map(|p| p.cred_id().clone())
-            .collect();
-        let (ccr, state) = self
-            .webauthn
-            .start_passkey_registration(user_uuid, owner_id, owner_id, Some(exclude))
-            .map_err(|e| {
-                GatewayError::Unauthorized(format!("passkey registration start failed: {e}"))
-            })?;
-        let mut map = self
-            .reg_states
-            .lock()
-            .map_err(|_| GatewayError::Unauthorized("reg state lock poisoned".into()))?;
-        map.insert(owner_id.to_string(), state);
-        Ok(ccr)
-    }
-
-    pub fn finish_registration(
-        &self,
-        owner_id: &str,
-        reg: &RegisterPublicKeyCredential,
-    ) -> Result<Passkey, GatewayError> {
-        let state = {
-            let mut map = self
-                .reg_states
-                .lock()
-                .map_err(|_| GatewayError::Unauthorized("reg state lock poisoned".into()))?;
-            map.remove(owner_id).ok_or_else(|| {
-                GatewayError::Unauthorized("no pending passkey registration challenge".into())
-            })?
-        };
-        self.webauthn
-            .finish_passkey_registration(reg, &state)
-            .map_err(|e| {
-                GatewayError::Unauthorized(format!("passkey registration verification failed: {e}"))
-            })
-    }
-
-    pub fn start_approval_auth(
-        &self,
-        ticket_id: &str,
-        passkeys: &[Passkey],
-    ) -> Result<RequestChallengeResponse, GatewayError> {
-        if passkeys.is_empty() {
-            return Err(GatewayError::Unauthorized(
-                "no registered passkeys for owner".to_string(),
-            ));
-        }
-        let (rcr, state) = self
-            .webauthn
-            .start_passkey_authentication(passkeys)
-            .map_err(|e| GatewayError::Unauthorized(format!("passkey auth start failed: {e}")))?;
-        let mut map = self
-            .auth_states
-            .lock()
-            .map_err(|_| GatewayError::Unauthorized("auth state lock poisoned".into()))?;
-        map.insert(ticket_id.to_string(), state);
-        Ok(rcr)
-    }
-
-    pub fn finish_approval_auth(
-        &self,
-        ticket_id: &str,
-        auth: &PublicKeyCredential,
-    ) -> Result<String, GatewayError> {
-        let state = {
-            let mut map = self
-                .auth_states
-                .lock()
-                .map_err(|_| GatewayError::Unauthorized("auth state lock poisoned".into()))?;
-            map.remove(ticket_id).ok_or_else(|| {
-                GatewayError::Unauthorized("no pending passkey auth challenge for ticket".into())
-            })?
-        };
-        let auth_result = self
-            .webauthn
-            .finish_passkey_authentication(auth, &state)
-            .map_err(|e| GatewayError::Unauthorized(format!("passkey verification failed: {e}")))?;
-        Ok(hex::encode(auth_result.cred_id()))
     }
 }
 

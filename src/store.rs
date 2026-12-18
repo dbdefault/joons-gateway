@@ -120,13 +120,6 @@ impl StateStore {
             CREATE INDEX IF NOT EXISTS idx_approvals_status_expires
                 ON approvals(status, expires_at);
 
-            CREATE TABLE IF NOT EXISTS passkey_credentials (
-                credential_id TEXT PRIMARY KEY,
-                owner_id TEXT NOT NULL,
-                passkey_json TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            );
-
             CREATE TABLE IF NOT EXISTS audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts INTEGER NOT NULL,
@@ -445,41 +438,6 @@ impl StateStore {
         Ok(changed)
     }
 
-    pub fn save_passkey(
-        &self,
-        credential_id: &str,
-        owner_id: &str,
-        passkey_json: &str,
-    ) -> Result<(), GatewayError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| GatewayError::Storage("lock poisoned".into()))?;
-        conn.execute(
-            "INSERT OR REPLACE INTO passkey_credentials (credential_id, owner_id, passkey_json, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![credential_id, owner_id, passkey_json, Self::now_unix()],
-        )
-        .map_err(|e| GatewayError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
-    pub fn list_passkeys_for_owner(&self, owner_id: &str) -> Result<Vec<String>, GatewayError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| GatewayError::Storage("lock poisoned".into()))?;
-        let mut stmt = conn
-            .prepare("SELECT passkey_json FROM passkey_credentials WHERE owner_id = ?1")
-            .map_err(|e| GatewayError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![owner_id], |row| row.get::<_, String>(0))
-            .map_err(|e| GatewayError::Storage(e.to_string()))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| GatewayError::Storage(e.to_string()))
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn record_audit(
         &self,
         client_id: &str,

@@ -7,7 +7,7 @@
 
 ## Context
 
-JOONS Gateway 261218 must aggregate multiple verified MCP modules behind a single endpoint, enforce per-client authorization, support zero-code module registration and hot-swap, and gate destructive tool calls behind **asynchronous, single-use, argument-bound user passkey approvals** (bound to requesting client, tool name, target host, canonicalized arguments, module build revision/hash, 120s TTL, single execution).
+JOONS Gateway 261218 must aggregate multiple verified MCP modules behind a single endpoint, enforce per-client authorization, support zero-code module registration and hot-swap, and gate destructive tool calls behind **asynchronous, single-use, argument-bound user password approvals** (bound to requesting client, tool name, target host, canonicalized arguments, module build revision/hash, 120s TTL, single execution).
 
 Design v0.2 Section 4 defined the decisive criterion:
 > If attaching JOONS user approval requires building and operating an additional external proxy/adapter server, adopt Option B (`rmcp`-based Rust control layer) and do not maintain two gateway cores.
@@ -21,7 +21,7 @@ Direct verification against the official `agentgateway/agentgateway` source repo
    - `mcp.tool.arguments` is not populated during `mcpAuthorization` evaluation (`has(mcp.tool.arguments)` evaluates to `false`). Authorization rules are limited to identity and tool/target names (`mcp.tool.name`, `mcp.tool.target`).
 2. **In-process CEL `mcpGuardrails` (`kind: expression`) is stateless:**
    - Source: official docs `documentation/mcp/guardrails/about/`.
-   - While CEL guardrails can read `mcp.params.arguments`, they cannot perform stateful SQLite ticket lookups, send push notifications (`ntfy`), verify WebAuthn passkeys, or issue asynchronous approval tickets.
+   - While CEL guardrails can read `mcp.params.arguments`, they cannot perform stateful SQLite ticket lookups, send push notifications (`ntfy`), verify owner approval, or issue asynchronous approval tickets.
 3. **Remote `mcpGuardrails` (`kind: remote`, `ExtMCP` gRPC) requires a separate external server AND cannot short-circuit with a normal JSON-RPC result:**
    - Source: `crates/protos/proto/ext_mcp.proto` and GitHub Issue `#3003` (*"ExtMcp: synthesized successful McpRequestResult for idempotent replay"*).
    - `ExtMcp::CheckRequest` returns `McpRequestResult { oneof result { Pass, bytes mutated, AuthorizationError error } }`.
@@ -37,7 +37,7 @@ Adopt **Option B** immediately without a separate comparison PoC:
 - **Authorization:** `cedar-policy` (in-process declarative policy engine).
 - **Configuration & Hot Reload:** `serde` + `TOML` + `notify` + `arc-swap`.
 - **State & Audit:** `SQLite` (WAL mode, compatible with `Litestream` backup/replication).
-- **Async User Approval:** Non-blocking ticket issuance (immediate return of approval ticket ID; no 120s held HTTP connections), bound to `(client_id, tool_name, target, args_sha256, module_revision)`, 120s TTL, single-use consumption, `ntfy` self-hosted notification hook, and `webauthn-rs` passkey verification.
+- **Async User Approval:** Non-blocking ticket issuance (immediate return of approval ticket ID; no 120s held HTTP connections), bound to `(client_id, tool_name, target, args_sha256, module_revision)`, 120s TTL, single-use consumption, `ntfy` self-hosted notification hook, and owner password verification via a trusted service.
 - **OAuth:** Delegate cryptography, token issuance, and OAuth flows to verified upstream libraries or an external Authorization Server (e.g., Ory Hydra / standard JWKS + OAuth metadata boundary); never hand-roll token or crypto algorithms.
 
 ## Consequences

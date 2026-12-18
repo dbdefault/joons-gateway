@@ -106,7 +106,7 @@ impl ApprovalManager {
                     "approval ticket has expired".to_string()
                 }
                 Some(rec) if rec.status == "pending" => {
-                    "approval ticket is still pending passkey confirmation".to_string()
+                    "approval ticket is still pending password confirmation".to_string()
                 }
                 Some(_) => {
                     "approval ticket does not match client, owner, tool, target, arguments, module revision, or policy revision"
@@ -168,7 +168,7 @@ impl ApprovalManager {
             ticket_id,
             expires_at,
             approval_url,
-            message: "Passkey approval required. Approve the ticket and re-submit the exact same request with approval_ticket.".to_string(),
+            message: "Password approval required. Approve the ticket and re-submit the exact same request with approval_ticket.".to_string(),
         }))
     }
 }

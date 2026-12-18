@@ -44,7 +44,7 @@ pub enum AdminCommand {
         #[arg(long)]
         owner_token_file: Option<std::path::PathBuf>,
         #[arg(long, default_value = "local-owner-cli")]
-        passkey_id: String,
+        approval_method: String,
     },
     /// Invalidate all unused pending/approved tickets (failover promotion guard).
     InvalidateApprovals,
@@ -180,7 +180,7 @@ pub fn run_admin(config_path: &Path, cmd: AdminCommand) -> Result<(), GatewayErr
             ticket_id,
             owner_id,
             owner_token_file,
-            passkey_id,
+            approval_method,
         } => {
             if owner_id != cfg.gateway.owner_id {
                 let _ = store.record_audit(
@@ -213,7 +213,7 @@ pub fn run_admin(config_path: &Path, cmd: AdminCommand) -> Result<(), GatewayErr
                 );
                 return Err(err);
             }
-            let approved = store.approve_ticket(&ticket_id, &owner_id, &passkey_id)?;
+            let approved = store.approve_ticket(&ticket_id, &owner_id, &approval_method)?;
             let _ = store.record_audit(
                 &owner_id,
                 "admin.approve_local",
