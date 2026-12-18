@@ -1,0 +1,69 @@
+﻿[gateway]
+state_db = "./gateway-state.db"
+policy_file = "./policies.example.cedar"
+# In OAuth-disabled dev mode, public_base_url MUST stay localhost/127.0.0.1.
+public_base_url = "http://127.0.0.1:8780"
+approval_ttl_secs = 120
+expose_menu_compat = false
+owner_id = "owner-local"
+# Never store plaintext admin tokens here. Set JOONS_OWNER_TOKEN_SHA256 in the environment
+# (or store only its SHA-256 hex digest in owner_token_sha256).
+
+[oauth]
+# Delegate OAuth 2.1 DCR, PKCE S256, consent, token issuance, refresh, and revocation
+# to an upstream Authorization Server (e.g., Ory Hydra).
+# Leave empty ONLY for localhost development mode.
+issuer = ""
+audience = "joons-gateway"
+jwks_uri = ""
+
+[webauthn]
+rp_id = "localhost"
+rp_origin = "http://localhost:8780"
+
+[ntfy]
+# Optional self-hosted ntfy server for async approval push notifications.
+server_url = ""
+topic = ""
+
+[[modules]]
+name = "joons-developer"
+transport = "stdio"
+executable = "joons-developer"
+args = ["serve"]
+target = "local"
+profile = "read-only"
+revision = "261218"
+enabled = true
+
+[[modules]]
+name = "joons-release"
+transport = "stdio"
+executable = "joons-release"
+args = ["serve"]
+target = "local"
+profile = "read-only"
+revision = "261218"
+enabled = true
+
+[[modules]]
+name = "joons-check"
+transport = "stdio"
+executable = "joons-check"
+args = ["serve"]
+target = "local"
+profile = "read-only"
+revision = "261218"
+enabled = true
+
+# Example external Streamable HTTP MCP module (auth headers resolved from env vars, never plaintext):
+# [[modules]]
+# name = "external-http-example"
+# transport = "streamable-http"
+# url = "https://mcp.example.invalid/mcp"
+# target = "remote"
+# profile = "read-only"
+# revision = "261218"
+# enabled = false
+# [modules.header_envs]
+# Authorization = "EXTERNAL_MCP_AUTH_HEADER"

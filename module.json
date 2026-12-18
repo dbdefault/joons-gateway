@@ -1,0 +1,53 @@
+﻿{
+  "schema_version": 1,
+  "product": "JOONS 3.0",
+  "module": "JOONS Gateway 261218",
+  "revision": "261218",
+  "repository": "dbdefault/joons-gateway",
+  "transport": "stdio",
+  "executable": "joons-gateway",
+  "args": [
+    "serve"
+  ],
+  "targets": [
+    "windows-x86_64",
+    "linux-x86_64"
+  ],
+  "tools": [
+    {
+      "id": "gateway.info",
+      "category": "Gateway/Status",
+      "description": "Read gateway revision, uptime, and runtime status."
+    },
+    {
+      "id": "gateway.clients",
+      "category": "Gateway/Access",
+      "description": "List registered AI clients and their policy scopes."
+    },
+    {
+      "id": "gateway.modules",
+      "category": "Gateway/Registry",
+      "description": "List installed, running, and exposed MCP modules."
+    },
+    {
+      "id": "gateway.audit",
+      "category": "Gateway/Audit",
+      "description": "Read gateway tool invocation audit records and summary counts."
+    },
+    {
+      "id": "gateway.allow_callback",
+      "category": "Gateway/Access",
+      "description": "Allow a new OAuth callback URI after user passkey approval."
+    },
+    {
+      "id": "gateway.revoke",
+      "category": "Gateway/Access",
+      "description": "Revoke an AI client connection after user passkey approval."
+    },
+    {
+      "id": "gateway.register",
+      "category": "Gateway/Registry",
+      "description": "Register a verified MCP module manifest after user passkey approval."
+    }
+  ]
+}

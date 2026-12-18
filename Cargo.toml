@@ -1,0 +1,49 @@
+﻿[package]
+name = "joons-gateway"
+version = "0.1.0+261218"
+edition = "2024"
+publish = false
+license = "MIT"
+repository = "https://github.com/dbdefault/joons-gateway"
+description = "JOONS 3.0 generic MCP gateway built on rmcp, axum, cedar-policy, and SQLite"
+
+[dependencies]
+arc-swap = "1"
+axum = "0.8"
+cedar-policy = "4"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+jsonwebtoken = "9"
+notify = "8"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rmcp = { version = "=3.16.0", default-features = false, features = ["server", "client", "transport-io", "transport-child-process", "transport-streamable-http-server", "transport-streamable-http-server-session", "transport-streamable-http-client", "transport-streamable-http-client-reqwest", "macros", "schemars", "tower"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "rt", "macros", "process", "time", "io-util", "sync", "net", "signal"] }
+toml = "0.8"
+tower = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+webauthn-rs = "0.6.3"
+
+[dev-dependencies]
+assert_cmd = "2"
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+
+
+
+

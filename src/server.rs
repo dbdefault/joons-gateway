@@ -1,0 +1,722 @@
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use arc_swap::ArcSwap;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
+};
+use rmcp::service::{Peer, RequestContext, RoleServer};
+use rmcp::{ServerHandler, ServiceExt, transport::stdio};
+use serde_json::{Map, Value, json};
+use tracing::debug;
+
+use crate::approval::ApprovalManager;
+use crate::auth::{OAuthVerifier, PasskeyService};
+use crate::config::{LiveConfig, ModuleConfig};
+use crate::error::GatewayError;
+use crate::policy::PolicyEngine;
+use crate::registry::ModuleRegistry;
+use crate::store::StateStore;
+use crate::{BUILD_COMMIT, MODULE, PRODUCT, REVISION};
+
+pub struct GatewayRuntime {
+    pub config: Arc<LiveConfig>,
+    pub store: Arc<StateStore>,
+    pub policy: ArcSwap<PolicyEngine>,
+    pub oauth: OAuthVerifier,
+    pub passkeys: PasskeyService,
+    pub approvals: ApprovalManager,
+    pub registry: Arc<ModuleRegistry>,
+    pub peers: Mutex<Vec<Peer<RoleServer>>>,
+    pub started_at: Instant,
+}
+
+impl GatewayRuntime {
+    pub async fn initialize(config_path: std::path::PathBuf) -> Result<Arc<Self>, GatewayError> {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = LiveConfig::load(config_path)?;
+        let snap = config.snapshot();
+        let store = Arc::new(StateStore::open(&snap.gateway.state_db)?);
+        let policy =
+            ArcSwap::from_pointee(PolicyEngine::load(snap.gateway.policy_file.as_deref())?);
+        let oauth = OAuthVerifier::new(snap.oauth.clone());
+        let passkeys = PasskeyService::new(&snap.webauthn)?;
+        let approvals = ApprovalManager::new(Arc::clone(&store));
+        let registry = Arc::new(ModuleRegistry::new());
+        let _ = registry.sync_modules(&snap.modules).await;
+
+        Ok(Arc::new(Self {
+            config,
+            store,
+            policy,
+            oauth,
+            passkeys,
+            approvals,
+            registry,
+            peers: Mutex::new(Vec::new()),
+            started_at: Instant::now(),
+        }))
+    }
+
+    pub fn register_peer(&self, peer: Peer<RoleServer>) {
+        if let Ok(mut guard) = self.peers.lock() {
+            guard.push(peer);
+        }
+    }
+
+    pub async fn broadcast_tool_list_changed(&self) {
+        let snapshot: Vec<Peer<RoleServer>> = match self.peers.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => return,
+        };
+        let mut alive = Vec::with_capacity(snapshot.len());
+        for peer in snapshot {
+            if peer.notify_tool_list_changed().await.is_ok() {
+                alive.push(peer);
+            } else {
+                debug!("pruned closed MCP peer during tools/list_changed broadcast");
+            }
+        }
+        if let Ok(mut guard) = self.peers.lock() {
+            *guard = alive;
+        }
+    }
+
+    pub async fn apply_config_reload(&self, next_cfg: &crate::config::GatewayFileConfig) {
+        if let Ok(new_policy) = PolicyEngine::load(next_cfg.gateway.policy_file.as_deref()) {
+            let old_rev = self.policy.load().revision().to_string();
+            let new_rev = new_policy.revision().to_string();
+            self.policy.store(Arc::new(new_policy));
+            if old_rev != new_rev {
+                let _ = self.store.invalidate_all_unused_approvals();
+            }
+        }
+        let changed = self.registry.sync_modules(&next_cfg.modules).await;
+        if changed {
+            self.broadcast_tool_list_changed().await;
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct GatewayServer {
+    runtime: Arc<GatewayRuntime>,
+    client_id: String,
+}
+
+impl GatewayServer {
+    pub fn new(runtime: Arc<GatewayRuntime>, client_id: impl Into<String>) -> Self {
+        Self {
+            runtime,
+            client_id: client_id.into(),
+        }
+    }
+
+    fn builtin_tools(&self) -> Vec<Tool> {
+        let mut tools = vec![
+            make_tool(
+                "gateway.info",
+                "Read gateway revision, uptime, and runtime status.",
+                json!({"type": "object", "properties": {}, "additionalProperties": false}),
+                true,
+                false,
+            ),
+            make_tool(
+                "gateway.clients",
+                "List registered AI clients and their policy scopes.",
+                json!({"type": "object", "properties": {}, "additionalProperties": false}),
+                true,
+                false,
+            ),
+            make_tool(
+                "gateway.modules",
+                "List installed, running, and exposed MCP modules.",
+                json!({"type": "object", "properties": {}, "additionalProperties": false}),
+                true,
+                false,
+            ),
+            make_tool(
+                "gateway.audit",
+                "Read gateway tool invocation audit records and summary counts.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                    },
+                    "additionalProperties": false
+                }),
+                true,
+                false,
+            ),
+            make_tool(
+                "gateway.allow_callback",
+                "Allow a new OAuth callback URI after user passkey approval.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "uri": { "type": "string", "minLength": 1 },
+                        "approval_ticket": { "type": "string" }
+                    },
+                    "required": ["uri"],
+                    "additionalProperties": false
+                }),
+                false,
+                true,
+            ),
+            make_tool(
+                "gateway.revoke",
+                "Revoke an AI client connection after user passkey approval.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "client_id": { "type": "string", "minLength": 1 },
+                        "approval_ticket": { "type": "string" }
+                    },
+                    "required": ["client_id"],
+                    "additionalProperties": false
+                }),
+                false,
+                true,
+            ),
+            make_tool(
+                "gateway.register",
+                "Register a verified MCP module manifest after user passkey approval.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "minLength": 1 },
+                        "transport": { "type": "string", "enum": ["stdio", "streamable-http"] },
+                        "executable": { "type": "string" },
+                        "args": { "type": "array", "items": { "type": "string" } },
+                        "url": { "type": "string" },
+                        "target": { "type": "string" },
+                        "profile": { "type": "string" },
+                        "revision": { "type": "string" },
+                        "approval_ticket": { "type": "string" }
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }),
+                false,
+                true,
+            ),
+        ];
+
+        if self.runtime.config.snapshot().gateway.expose_menu_compat {
+            tools.push(make_tool(
+                "menu.list",
+                "List available tools grouped by module for tool-count-limited clients.",
+                json!({"type": "object", "properties": {}, "additionalProperties": false}),
+                true,
+                false,
+            ));
+            tools.push(make_tool(
+                "menu.get",
+                "Read the exact input schema and metadata for a single tool.",
+                json!({
+                    "type": "object",
+                    "properties": { "name": { "type": "string", "minLength": 1 } },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }),
+                true,
+                false,
+            ));
+            tools.push(make_tool(
+                "menu.call",
+                "Invoke a tool by exact name through the gateway policy and approval pipeline.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "minLength": 1 },
+                        "arguments": { "type": "object" }
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }),
+                false,
+                true,
+            ));
+        }
+        tools
+    }
+
+    fn resolve_profile(&self, tool_name: &str) -> (String, String, String, String) {
+        match tool_name {
+            "gateway.info" | "gateway.modules" | "menu.list" | "menu.get" => (
+                "gateway".to_string(),
+                "local".to_string(),
+                "read-only".to_string(),
+                REVISION.to_string(),
+            ),
+            "gateway.clients" | "gateway.audit" => (
+                "gateway".to_string(),
+                "local".to_string(),
+                "admin-read".to_string(),
+                REVISION.to_string(),
+            ),
+            "gateway.allow_callback" | "gateway.revoke" | "gateway.register" => (
+                "gateway".to_string(),
+                "local".to_string(),
+                "approval-required".to_string(),
+                REVISION.to_string(),
+            ),
+            other => {
+                if let Some(route) = self.runtime.registry.snapshot().tool_routes.get(other) {
+                    (
+                        route.module_name.clone(),
+                        route.target.clone(),
+                        route.profile.clone(),
+                        route.revision.clone(),
+                    )
+                } else {
+                    (
+                        "unknown".to_string(),
+                        "local".to_string(),
+                        "read-only".to_string(),
+                        "000000".to_string(),
+                    )
+                }
+            }
+        }
+    }
+
+    pub async fn invoke_tool_for_test(
+        &self,
+        tool_name: &str,
+        args_map: Map<String, Value>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.invoke_inner(tool_name, args_map).await
+    }
+
+    async fn invoke_inner(
+        &self,
+        tool_name: &str,
+        mut args_map: Map<String, Value>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let start = Instant::now();
+
+        let client = self
+            .runtime
+            .store
+            .get_client(&self.client_id)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
+            .ok_or_else(|| ErrorData::invalid_request("unregistered client", None))?;
+        if client.revoked {
+            let _ = self.runtime.store.record_audit(
+                &self.client_id,
+                tool_name,
+                "local",
+                "gateway",
+                "denied",
+                None,
+                start.elapsed().as_millis() as i64,
+                "client revoked",
+            );
+            return Err(ErrorData::invalid_request(
+                "client connection has been revoked",
+                None,
+            ));
+        }
+
+        if tool_name == "menu.call" && self.runtime.config.snapshot().gateway.expose_menu_compat {
+            let target_name = args_map
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ErrorData::invalid_params("missing 'name'", None))?
+                .to_string();
+            if target_name == "menu.call" {
+                return Err(ErrorData::invalid_params(
+                    "recursive menu.call is forbidden",
+                    None,
+                ));
+            }
+            let inner_args = args_map
+                .get("arguments")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            return Box::pin(self.invoke_inner(&target_name, inner_args)).await;
+        }
+
+        let (module_name, target, profile, revision) = self.resolve_profile(tool_name);
+        let policy = self.runtime.policy.load();
+        let allowed = policy
+            .is_allowed(&self.client_id, &client.role, tool_name, &profile)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        if !allowed {
+            let _ = self.runtime.store.record_audit(
+                &self.client_id,
+                tool_name,
+                &target,
+                &module_name,
+                "denied",
+                None,
+                start.elapsed().as_millis() as i64,
+                "cedar policy denied",
+            );
+            return Err(ErrorData::invalid_request(
+                format!("policy denied invocation of '{tool_name}'"),
+                None,
+            ));
+        }
+
+        let supplied_ticket = args_map
+            .remove("approval_ticket")
+            .and_then(|v| v.as_str().map(ToOwned::to_owned));
+
+        if profile == "approval-required" {
+            let cfg = self.runtime.config.snapshot();
+            let args_for_hash = Value::Object(args_map.clone());
+            match self
+                .runtime
+                .approvals
+                .enforce_or_issue(
+                    supplied_ticket.as_deref(),
+                    &self.client_id,
+                    &cfg.gateway.owner_id,
+                    tool_name,
+                    &target,
+                    &args_for_hash,
+                    &revision,
+                    policy.revision(),
+                    cfg.gateway.approval_ttl_secs,
+                    &cfg.gateway.public_base_url,
+                    &cfg.ntfy,
+                )
+                .await
+            {
+                Ok(Some(pending)) => {
+                    let _ = self.runtime.store.record_audit(
+                        &self.client_id,
+                        tool_name,
+                        &target,
+                        &module_name,
+                        "approval_pending",
+                        Some(&pending.ticket_id),
+                        start.elapsed().as_millis() as i64,
+                        "async approval ticket issued",
+                    );
+                    let val = serde_json::to_value(pending)
+                        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                    return Ok(CallToolResult::structured(val));
+                }
+                Ok(None) => {}
+                Err(GatewayError::ApprovalRejected(reason)) => {
+                    let _ = self.runtime.store.record_audit(
+                        &self.client_id,
+                        tool_name,
+                        &target,
+                        &module_name,
+                        "denied",
+                        supplied_ticket.as_deref(),
+                        start.elapsed().as_millis() as i64,
+                        &reason,
+                    );
+                    return Err(ErrorData::invalid_request(reason, None));
+                }
+                Err(err) => {
+                    return Err(ErrorData::internal_error(err.to_string(), None));
+                }
+            }
+        }
+
+        let result = match tool_name {
+            "gateway.info" => {
+                let reg = self.runtime.registry.snapshot();
+                let running_modules = reg.statuses.iter().filter(|m| m.running).count();
+                Ok(CallToolResult::structured(json!({
+                    "product": PRODUCT,
+                    "module": MODULE,
+                    "revision": REVISION,
+                    "commit": BUILD_COMMIT,
+                    "uptime_secs": self.runtime.started_at.elapsed().as_secs(),
+                    "oauth_mode": self.runtime.oauth.mode_label(),
+                    "policy_revision": policy.revision(),
+                    "modules_configured": reg.statuses.len(),
+                    "modules_running": running_modules,
+                    "downstream_tools": reg.tool_routes.len()
+                })))
+            }
+            "gateway.clients" => {
+                let clients = self
+                    .runtime
+                    .store
+                    .list_clients()
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                let callbacks = self
+                    .runtime
+                    .store
+                    .list_callbacks()
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok(CallToolResult::structured(json!({
+                    "clients": clients,
+                    "allowed_callbacks": callbacks
+                })))
+            }
+            "gateway.modules" => {
+                let reg = self.runtime.registry.snapshot();
+                Ok(CallToolResult::structured(json!({
+                    "modules": reg.statuses
+                })))
+            }
+            "gateway.audit" => {
+                let limit = args_map
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50)
+                    .clamp(1, 200) as usize;
+                let (records, summary) = self
+                    .runtime
+                    .store
+                    .list_audit(limit)
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok(CallToolResult::structured(json!({
+                    "summary": summary,
+                    "records": records
+                })))
+            }
+            "gateway.allow_callback" => {
+                let uri = args_map
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ErrorData::invalid_params("missing 'uri'", None))?;
+                self.runtime
+                    .store
+                    .allow_callback(uri, &self.client_id)
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok(CallToolResult::structured(json!({
+                    "allowed": true,
+                    "uri": uri
+                })))
+            }
+            "gateway.revoke" => {
+                let target_client = args_map
+                    .get("client_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ErrorData::invalid_params("missing 'client_id'", None))?;
+                let revoked = self
+                    .runtime
+                    .store
+                    .revoke_client(target_client)
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok(CallToolResult::structured(json!({
+                    "client_id": target_client,
+                    "revoked": revoked
+                })))
+            }
+            "gateway.register" => {
+                let name = args_map
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ErrorData::invalid_params("missing 'name'", None))?
+                    .to_string();
+                let transport = args_map
+                    .get("transport")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stdio")
+                    .to_string();
+                let executable = args_map
+                    .get("executable")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let url = args_map
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let args = args_map
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| vec!["serve".to_string()]);
+                let target_host = args_map
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("local")
+                    .to_string();
+                let mod_profile = args_map
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .unwrap_or("read-only")
+                    .to_string();
+                let mod_rev = args_map
+                    .get("revision")
+                    .and_then(Value::as_str)
+                    .unwrap_or("000000")
+                    .to_string();
+
+                let mut modules = self.runtime.config.snapshot().modules.clone();
+                modules.retain(|m| m.name != name);
+                modules.push(ModuleConfig {
+                    name: name.clone(),
+                    transport,
+                    executable,
+                    args,
+                    url,
+                    header_envs: Default::default(),
+                    target: target_host,
+                    profile: mod_profile,
+                    revision: mod_rev,
+                    enabled: true,
+                    env: Default::default(),
+                });
+                let changed = self.runtime.registry.sync_modules(&modules).await;
+                if changed {
+                    self.runtime.broadcast_tool_list_changed().await;
+                }
+                let status = self
+                    .runtime
+                    .registry
+                    .snapshot()
+                    .statuses
+                    .iter()
+                    .find(|s| s.name == name)
+                    .cloned();
+                Ok(CallToolResult::structured(json!({
+                    "registered": true,
+                    "module": status
+                })))
+            }
+            "menu.list" if self.runtime.config.snapshot().gateway.expose_menu_compat => {
+                let reg = self.runtime.registry.snapshot();
+                let items: Vec<Value> = reg
+                    .tool_routes
+                    .values()
+                    .map(|r| {
+                        json!({
+                            "name": r.tool.name,
+                            "module": r.module_name,
+                            "profile": r.profile,
+                            "description": r.tool.description
+                        })
+                    })
+                    .collect();
+                Ok(CallToolResult::structured(json!({ "tools": items })))
+            }
+            "menu.get" if self.runtime.config.snapshot().gateway.expose_menu_compat => {
+                let name = args_map
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ErrorData::invalid_params("missing 'name'", None))?;
+                let reg = self.runtime.registry.snapshot();
+                let route = reg.tool_routes.get(name).ok_or_else(|| {
+                    ErrorData::invalid_params(format!("unknown tool '{name}'"), None)
+                })?;
+                let val = serde_json::to_value(&route.tool)
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok(CallToolResult::structured(val))
+            }
+            other => {
+                let args = if args_map.is_empty() {
+                    None
+                } else {
+                    Some(args_map)
+                };
+                self.runtime
+                    .registry
+                    .call_downstream(other, args)
+                    .await
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))
+            }
+        };
+
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        let detail = match &result {
+            Ok(_) => "completed".to_string(),
+            Err(e) => e.message.to_string(),
+        };
+        let _ = self.runtime.store.record_audit(
+            &self.client_id,
+            tool_name,
+            &target,
+            &module_name,
+            outcome,
+            supplied_ticket.as_deref(),
+            start.elapsed().as_millis() as i64,
+            &detail,
+        );
+
+        result
+    }
+}
+
+impl ServerHandler for GatewayServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .build(),
+        )
+        .with_server_info(Implementation::new("joons-gateway", REVISION).with_title(MODULE))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        self.runtime.register_peer(context.peer.clone());
+        let mut all = self.builtin_tools();
+        let reg = self.runtime.registry.snapshot();
+        for route in reg.tool_routes.values() {
+            all.push(route.tool.clone());
+        }
+        Ok(ListToolsResult::with_all_items(all))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        self.runtime.register_peer(context.peer.clone());
+        let name = request.name.to_string();
+        let args_map = request.arguments.unwrap_or_default();
+        let res = self.invoke_inner(&name, args_map).await?;
+        Ok(res.into())
+    }
+}
+
+fn make_tool(
+    name: &'static str,
+    description: &'static str,
+    schema: Value,
+    read_only: bool,
+    destructive: bool,
+) -> Tool {
+    let schema_map = schema.as_object().cloned().unwrap_or_default();
+    let mut tool = Tool::new(name, description, Arc::new(schema_map));
+    tool.annotations = Some(
+        ToolAnnotations::new()
+            .read_only(read_only)
+            .destructive(destructive)
+            .idempotent(read_only)
+            .open_world(false),
+    );
+    tool
+}
+
+pub async fn serve_stdio(runtime: Arc<GatewayRuntime>) -> Result<(), Box<dyn std::error::Error>> {
+    let _watcher = runtime.config.start_watcher()?;
+    let mut rx = runtime.config.subscribe();
+    let rt_reload = Arc::clone(&runtime);
+    tokio::spawn(async move {
+        while let Ok(next_cfg) = rx.recv().await {
+            rt_reload.apply_config_reload(&next_cfg).await;
+        }
+    });
+
+    let server = GatewayServer::new(runtime, "local-admin");
+    server.serve(stdio()).await?.waiting().await?;
+    Ok(())
+}

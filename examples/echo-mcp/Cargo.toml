@@ -1,0 +1,12 @@
+﻿[package]
+name = "joons-echo-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Independent standalone stdio MCP example to verify zero-code module registration in JOONS Gateway"
+
+[dependencies]
+rmcp = { version = "=3.16.0", default-features = false, features = ["server", "transport-io", "macros", "schemars"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
