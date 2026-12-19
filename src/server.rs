@@ -965,6 +965,24 @@ impl GatewayServer {
             }
         };
 
+        // Show which PC actually ran the tool (Astra review: success
+        // responses carried no execution host). Thin annotation only:
+        // downstream payload is otherwise passed through unchanged.
+        let mut result = result;
+        if let Ok(res) = &mut result {
+            let executed_on = if target == "local" {
+                "JOONS-SEATTLE".to_string()
+            } else {
+                target.clone()
+            };
+            if let Some(Value::Object(map)) = &mut res.structured_content {
+                map.entry("executed_on".to_string())
+                    .or_insert_with(|| Value::String(executed_on));
+                let refreshed = CallToolResult::structured(Value::Object(map.clone()));
+                res.content = refreshed.content;
+            }
+        }
+
         let outcome = if result.is_ok() { "ok" } else { "error" };
         let detail = match &result {
             Ok(_) => format!("completed; {id_tag}"),
