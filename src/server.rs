@@ -4,9 +4,9 @@ use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
-    ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
+    Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+    Tool, ToolAnnotations,
 };
 use rmcp::service::{Peer, RequestContext, RoleServer};
 use rmcp::{ServerHandler, ServiceExt, transport::stdio};
@@ -965,25 +965,26 @@ impl GatewayServer {
             }
         };
 
-        // Show which PC actually ran the tool (Astra review: success
-        // responses carried no execution host). Thin annotation only:
-        // downstream payload is otherwise passed through unchanged.
+        // Show which PC actually ran the tool and surface downstream
+        // failures as MCP errors (Astra review: executed_on annotation
+        // replaced image content with text, and ok:false payloads kept
+        // isError unset so callers mistook failures for success).
+        // Thin annotation only: every content block is preserved.
         let mut result = result;
         if let Ok(res) = &mut result {
             let executed_on = if target == "local" {
-                "JOONS-SEATTLE".to_string()
+                "JOONS-SEATTLE"
             } else {
-                target.clone()
+                target.as_str()
             };
-            if let Some(Value::Object(map)) = &mut res.structured_content {
-                map.entry("executed_on".to_string())
-                    .or_insert_with(|| Value::String(executed_on));
-                let refreshed = CallToolResult::structured(Value::Object(map.clone()));
-                res.content = refreshed.content;
-            }
+            annotate_result(res, executed_on);
         }
 
-        let outcome = if result.is_ok() { "ok" } else { "error" };
+        let outcome = match &result {
+            Ok(res) if res.is_error == Some(true) => "error",
+            Ok(_) => "ok",
+            Err(_) => "error",
+        };
         let detail = match &result {
             Ok(_) => format!("completed; {id_tag}"),
             Err(e) => format!("{}; {id_tag}", e.message),
@@ -1071,6 +1072,73 @@ impl ServerHandler for GatewayServer {
     }
 }
 
+/// A downstream payload that reports its own failure: `ok:false`, a
+/// non-empty `error_code`, or `status:"error"|"failed"` (phone/hands
+/// wrappers). Partial successes (`ok:true, partial:true`) stay success.
+fn payload_is_failure(map: &Map<String, Value>) -> bool {
+    map.get("ok") == Some(&Value::Bool(false))
+        || map
+            .get("error_code")
+            .and_then(Value::as_str)
+            .is_some_and(|code| !code.trim().is_empty())
+        || matches!(
+            map.get("status").and_then(Value::as_str),
+            Some("error" | "failed")
+        )
+}
+
+/// Add `executed_on` without dropping any content block, and set
+/// `is_error` when the payload itself reports failure. Only the text
+/// block that mirrors the structured payload is refreshed; image,
+/// audio and resource blocks pass through untouched, in order.
+/// Text-only JSON envelopes (joons-search) are annotated in place.
+fn annotate_result(res: &mut CallToolResult, executed_on: &str) {
+    if let Some(Value::Object(map)) = &mut res.structured_content {
+        if payload_is_failure(map) {
+            res.is_error = Some(true);
+        }
+        let before = Value::Object(map.clone());
+        map.entry("executed_on".to_string())
+            .or_insert_with(|| Value::String(executed_on.to_string()));
+        let after = Value::Object(map.clone());
+        if after != before {
+            for block in &mut res.content {
+                if let ContentBlock::Text(text) = block
+                    && serde_json::from_str::<Value>(&text.text).ok().as_ref() == Some(&before)
+                {
+                    text.text = after.to_string();
+                    break;
+                }
+            }
+        }
+        return;
+    }
+    if res.structured_content.is_some() {
+        return;
+    }
+    for block in &mut res.content {
+        let ContentBlock::Text(text) = block else {
+            continue;
+        };
+        let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&text.text) else {
+            continue;
+        };
+        // Only envelope-shaped JSON is annotated; arbitrary JSON text
+        // payloads pass through byte-for-byte.
+        if !(map.contains_key("ok") || map.contains_key("error_code") || map.contains_key("status"))
+        {
+            continue;
+        }
+        if payload_is_failure(&map) {
+            res.is_error = Some(true);
+        }
+        map.entry("executed_on".to_string())
+            .or_insert_with(|| Value::String(executed_on.to_string()));
+        text.text = Value::Object(map).to_string();
+        break;
+    }
+}
+
 fn make_tool(
     name: &'static str,
     description: &'static str,
@@ -1103,4 +1171,75 @@ pub async fn serve_stdio(runtime: Arc<GatewayRuntime>) -> Result<(), Box<dyn std
     let server = GatewayServer::new(runtime, "local-admin");
     server.serve(stdio()).await?.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod annotate_tests {
+    use super::*;
+
+    fn text_json(block: &ContentBlock) -> Value {
+        serde_json::from_str(&block.as_text().unwrap().text).unwrap()
+    }
+
+    #[test]
+    fn image_block_preserved_and_executed_on_added() {
+        let payload = json!({"ok": true, "image": {"mime_type": "image/png"}});
+        let mut res = CallToolResult::structured(payload.clone());
+        res.content
+            .push(ContentBlock::image("aGVsbG8=", "image/png"));
+        annotate_result(&mut res, "JOONS-BRAIN");
+        assert_eq!(res.content.len(), 2);
+        let image = res.content[1].as_image().expect("image block kept");
+        assert_eq!(image.data, "aGVsbG8=");
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(
+            res.structured_content.unwrap()["executed_on"],
+            "JOONS-BRAIN"
+        );
+        assert_eq!(text_json(&res.content[0])["executed_on"], "JOONS-BRAIN");
+        assert_ne!(res.is_error, Some(true));
+    }
+
+    #[test]
+    fn text_only_not_configured_becomes_mcp_error() {
+        let mut res = CallToolResult::success(vec![ContentBlock::text(
+            json!({"ok": false, "error_code": "NOT_CONFIGURED"}).to_string(),
+        )]);
+        annotate_result(&mut res, "JOONS-SEATTLE");
+        assert_eq!(res.is_error, Some(true));
+        assert_eq!(text_json(&res.content[0])["executed_on"], "JOONS-SEATTLE");
+        assert_eq!(text_json(&res.content[0])["error_code"], "NOT_CONFIGURED");
+    }
+
+    #[test]
+    fn structured_status_error_becomes_mcp_error() {
+        let mut res = CallToolResult::structured(json!({"status": "error", "exit_code": -1}));
+        annotate_result(&mut res, "JOONS-BRAIN");
+        assert_eq!(res.is_error, Some(true));
+    }
+
+    #[test]
+    fn partial_success_stays_success() {
+        let mut res = CallToolResult::success(vec![ContentBlock::text(
+            json!({"ok": true, "partial": true, "results": []}).to_string(),
+        )]);
+        annotate_result(&mut res, "JOONS-SEATTLE");
+        assert_ne!(res.is_error, Some(true));
+        assert_eq!(text_json(&res.content[0])["partial"], true);
+    }
+
+    #[test]
+    fn plain_text_and_arbitrary_json_untouched() {
+        let mut res = CallToolResult::success(vec![
+            ContentBlock::text("plain result"),
+            ContentBlock::text(json!({"title": "note"}).to_string()),
+        ]);
+        annotate_result(&mut res, "JOONS-SEATTLE");
+        assert_eq!(res.content[0].as_text().unwrap().text, "plain result");
+        assert_eq!(
+            res.content[1].as_text().unwrap().text,
+            json!({"title": "note"}).to_string()
+        );
+        assert_ne!(res.is_error, Some(true));
+    }
 }

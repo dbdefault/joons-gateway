@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Implementation,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
+    Implementation,
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
     ToolAnnotations,
 };
@@ -71,7 +72,35 @@ impl ServerHandler for EchoServer {
                 .open_world(false),
         );
 
-        Ok(ListToolsResult::with_all_items(vec![ping_tool, mutate_tool]))
+        let empty_schema = json!({"type": "object", "properties": {}, "additionalProperties": false});
+        let mut image_tool = Tool::new(
+            "echo.image",
+            "Return structured payload plus a PNG image block.",
+            Arc::new(empty_schema.as_object().cloned().unwrap_or_default()),
+        );
+        image_tool.annotations = Some(
+            ToolAnnotations::new()
+                .read_only(true)
+                .destructive(false)
+                .idempotent(true)
+                .open_world(false),
+        );
+        let mut fail_tool = Tool::new(
+            "echo.fail",
+            "Return a text-only ok:false NOT_CONFIGURED envelope.",
+            Arc::new(empty_schema.as_object().cloned().unwrap_or_default()),
+        );
+        fail_tool.annotations = Some(
+            ToolAnnotations::new()
+                .read_only(true)
+                .destructive(false)
+                .idempotent(true)
+                .open_world(false),
+        );
+
+        Ok(ListToolsResult::with_all_items(vec![
+            ping_tool, mutate_tool, image_tool, fail_tool,
+        ]))
     }
 
     async fn call_tool(
@@ -119,6 +148,19 @@ impl ServerHandler for EchoServer {
                 }))
                 .into())
             }
+            "echo.image" => {
+                let mut res = CallToolResult::structured(json!({
+                    "tag": self.tag,
+                    "ok": true
+                }));
+                res.content
+                    .push(ContentBlock::image("aGVsbG8=", "image/png"));
+                Ok(res.into())
+            }
+            "echo.fail" => Ok(CallToolResult::success(vec![ContentBlock::text(
+                json!({"ok": false, "error_code": "NOT_CONFIGURED"}).to_string(),
+            )])
+            .into()),
             _ => Err(ErrorData::invalid_params("unknown tool", None)),
         }
     }
