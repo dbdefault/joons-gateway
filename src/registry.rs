@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tracing::{info, warn};
 
-use crate::config::ModuleConfig;
+use crate::config::{HostConfig, ModuleConfig};
 use crate::error::GatewayError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +46,7 @@ pub struct ToolRoute {
 
 #[derive(Default)]
 pub struct RegistrySnapshot {
+    pub hosts: Vec<HostConfig>,
     pub modules: BTreeMap<String, Arc<LiveModule>>,
     pub statuses: Vec<ModuleStatus>,
     pub tool_routes: BTreeMap<String, ToolRoute>,
@@ -80,7 +81,7 @@ impl ModuleRegistry {
     /// - If an updated module fails to start/probe, any existing healthy instance
     ///   for the same module name is preserved so live traffic is not disrupted.
     /// - Returns `true` if the set of exposed tool names/revisions changed.
-    pub async fn sync_modules(&self, configs: &[ModuleConfig]) -> bool {
+    pub async fn sync_modules(&self, configs: &[ModuleConfig], hosts: &[HostConfig]) -> bool {
         let prev = self.snapshot();
         let prev_keys: Vec<(String, String)> = prev
             .tool_routes
@@ -88,7 +89,10 @@ impl ModuleRegistry {
             .map(|(k, r)| (k.clone(), r.revision.clone()))
             .collect();
 
-        let mut next = RegistrySnapshot::default();
+        let mut next = RegistrySnapshot {
+            hosts: hosts.to_vec(),
+            ..RegistrySnapshot::default()
+        };
 
         for cfg in configs {
             if !cfg.enabled {
@@ -174,11 +178,17 @@ impl ModuleRegistry {
         &self,
         tool_name: &str,
         arguments: Option<Map<String, Value>>,
+        host: Option<&HostConfig>,
     ) -> Result<CallToolResult, GatewayError> {
         let snap = self.snapshot();
         let route = snap.tool_routes.get(tool_name).ok_or_else(|| {
             GatewayError::InvalidRequest(format!("unknown downstream tool '{tool_name}'"))
         })?;
+        // Remote host: run the same module on that PC over SSH stdio MCP.
+        // No fallback: any failure is reported against the selected host.
+        if let Some(host) = host.filter(|h| !h.local) {
+            return call_remote(host, &route.module_name, tool_name, arguments).await;
+        }
         let live = snap
             .modules
             .get(&route.module_name)
@@ -345,4 +355,124 @@ async fn connect_and_probe(cfg: &ModuleConfig) -> Result<LiveModule, GatewayErro
         client,
         tools,
     })
+}
+
+/// Build the fixed remote command line. The executable comes only from
+/// operator config (validated: no quotes/shell metacharacters); callers can
+/// never supply a command.
+pub fn remote_command_line(command: &str) -> String {
+    format!("\"{command}\" serve")
+}
+
+async fn call_remote(
+    host: &HostConfig,
+    module_name: &str,
+    tool_name: &str,
+    arguments: Option<Map<String, Value>>,
+) -> Result<CallToolResult, GatewayError> {
+    let command = host.module_commands.get(module_name).ok_or_else(|| {
+        GatewayError::Module {
+            module: module_name.to_string(),
+            message: format!(
+                "host '{}' has no command configured for module '{}'; not falling back to another PC",
+                host.name, module_name
+            ),
+        }
+    })?;
+    let remote_line = remote_command_line(command);
+    let mut ssh_args: Vec<String> = vec![
+        "-T".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=8".into(),
+        "-o".into(),
+        "ServerAliveInterval=15".into(),
+        "-o".into(),
+        "ServerAliveCountMax=2".into(),
+    ];
+    if let Some(cfg) = &host.ssh_config {
+        ssh_args.push("-F".into());
+        ssh_args.push(cfg.to_string_lossy().into_owned());
+    }
+    ssh_args.push(host.ssh_alias.clone());
+    ssh_args.push(remote_line);
+
+    let work = async {
+        let command_wrap = CommandWrap::with_new("ssh", |cmd| {
+            cmd.args(&ssh_args);
+            cmd.env_clear();
+            for key in [
+                "PATH",
+                "HOME",
+                "USERPROFILE",
+                "SystemRoot",
+                "SYSTEMROOT",
+                "TEMP",
+                "TMP",
+            ] {
+                if let Ok(val) = std::env::var(key) {
+                    cmd.env(key, val);
+                }
+            }
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+        });
+        let transport = TokioChildProcess::new(command_wrap).map_err(|e| GatewayError::Module {
+            module: module_name.to_string(),
+            message: format!("failed to spawn ssh for host '{}': {e}", host.name),
+        })?;
+        let client =
+            ().serve(transport)
+                .await
+                .map_err(|e| GatewayError::Module {
+                    module: module_name.to_string(),
+                    message: format!(
+                        "remote MCP handshake failed on host '{}' (no fallback): {e}",
+                        host.name
+                    ),
+                })?;
+        let mut params = CallToolRequestParams::new(tool_name.to_string());
+        if let Some(args) = arguments {
+            params = params.with_arguments(args);
+        }
+        let result = client
+            .peer()
+            .call_tool(params)
+            .await
+            .map_err(|e| GatewayError::Module {
+                module: module_name.to_string(),
+                message: format!(
+                    "remote call failed on host '{}' (no fallback): {e}",
+                    host.name
+                ),
+            });
+        let _ = client.cancel().await;
+        result
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(120), work)
+        .await
+        .map_err(|_| GatewayError::Module {
+            module: module_name.to_string(),
+            message: format!(
+                "remote call timed out after 120s on host '{}' (no fallback)",
+                host.name
+            ),
+        })?
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    #[test]
+    fn remote_command_line_quotes_windows_path() {
+        assert_eq!(
+            remote_command_line(r"C:\AI_work\joons3-modules\joons-files.exe"),
+            r#""C:\AI_work\joons3-modules\joons-files.exe" serve"#
+        );
+    }
 }

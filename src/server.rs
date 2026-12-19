@@ -15,7 +15,7 @@ use tracing::debug;
 
 use crate::approval::ApprovalManager;
 use crate::auth::{OAuthVerifier, VerifiedCaller};
-use crate::config::{LiveConfig, ModuleConfig};
+use crate::config::{HostConfig, LiveConfig, ModuleConfig, is_routable_module};
 use crate::error::GatewayError;
 use crate::policy::PolicyEngine;
 use crate::registry::ModuleRegistry;
@@ -46,7 +46,7 @@ impl GatewayRuntime {
         let oauth = OAuthVerifier::new(snap.oauth.clone());
         let approvals = ApprovalManager::new(Arc::clone(&store));
         let registry = Arc::new(ModuleRegistry::new());
-        let _ = registry.sync_modules(&snap.modules).await;
+        let _ = registry.sync_modules(&snap.modules, &snap.hosts).await;
 
         Ok(Arc::new(Self {
             config,
@@ -123,7 +123,10 @@ impl GatewayRuntime {
                 let _ = self.store.invalidate_all_unused_approvals();
             }
         }
-        let changed = self.registry.sync_modules(&next_cfg.modules).await;
+        let changed = self
+            .registry
+            .sync_modules(&next_cfg.modules, &next_cfg.hosts)
+            .await;
         if changed {
             self.broadcast_tool_list_changed().await;
         }
@@ -370,6 +373,52 @@ impl GatewayServer {
         tools
     }
 
+    /// Add `target_pc` to Files/Obsidian tool schemas when hosts exist.
+    fn expose_tool(&self, route: &crate::registry::ToolRoute) -> Tool {
+        let cfg = self.runtime.config.snapshot();
+        if cfg.hosts.is_empty() || !is_routable_module(&route.module_name) {
+            return route.tool.clone();
+        }
+        let default_name = cfg
+            .default_host()
+            .map(|h| h.name.clone())
+            .unwrap_or_default();
+        let mut val = match serde_json::to_value(&route.tool) {
+            Ok(v) => v,
+            Err(_) => return route.tool.clone(),
+        };
+        if let Some(obj) = val.as_object_mut() {
+            let desc = obj
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            obj.insert(
+                "description".into(),
+                Value::String(format!(
+                    "{desc} target_pc selects the PC (default {default_name})."
+                )),
+            );
+            if let Some(schema) = obj.get_mut("inputSchema").and_then(Value::as_object_mut) {
+                let props = schema
+                    .entry("properties".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(props) = props.as_object_mut() {
+                    props.insert(
+                        "target_pc".into(),
+                        json!({
+                            "type": "string",
+                            "enum": cfg.hosts.iter().map(|h| h.name.clone()).collect::<Vec<_>>(),
+                            "default": default_name,
+                            "description": "PC to execute on; no fallback to another PC"
+                        }),
+                    );
+                }
+            }
+        }
+        serde_json::from_value(val).unwrap_or_else(|_| route.tool.clone())
+    }
+
     fn resolve_profile(&self, tool_name: &str) -> (String, String, String, String) {
         match tool_name {
             "gateway.info" | "gateway.modules" | "menu.list" | "menu.get" => (
@@ -491,7 +540,47 @@ impl GatewayServer {
             return Box::pin(self.invoke_inner(caller, &target_name, inner_args)).await;
         }
 
-        let (module_name, target, profile, revision) = self.resolve_profile(tool_name);
+        let (module_name, mut target, profile, revision) = self.resolve_profile(tool_name);
+        // Remote PC routing for Files/Obsidian. The selected host is bound
+        // into the approval hash and audit target; failure never falls back.
+        let mut selected_host: Option<HostConfig> = None;
+        {
+            let cfg = self.runtime.config.snapshot();
+            if is_routable_module(&module_name) && !cfg.hosts.is_empty() {
+                let requested = match args_map.get("target_pc") {
+                    None => None,
+                    Some(Value::String(v)) => Some(v.clone()),
+                    Some(_) => {
+                        return Err(ErrorData::invalid_params(
+                            "target_pc must be a string",
+                            None,
+                        ));
+                    }
+                };
+                let host = cfg
+                    .resolve_host(requested.as_deref())
+                    .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?
+                    .expect("hosts non-empty");
+                target = host.name.clone();
+                args_map.insert("target_pc".into(), Value::String(host.name.clone()));
+                if module_name == "joons-obsidian" && tool_name != "notes.search_cli" {
+                    let vault_missing = args_map
+                        .get("vault")
+                        .and_then(Value::as_str)
+                        .map(|v| v.trim().is_empty())
+                        .unwrap_or(true);
+                    if vault_missing && let Some(vault) = &host.default_vault {
+                        args_map.insert("vault".into(), Value::String(vault.clone()));
+                    }
+                }
+                selected_host = Some(host);
+            } else if args_map.contains_key("target_pc") {
+                return Err(ErrorData::invalid_params(
+                    "target_pc is only supported for joons-files and joons-obsidian tools",
+                    None,
+                ));
+            }
+        }
         let policy = self.runtime.policy.load();
         let allowed = policy
             .is_allowed(&caller.client_id, &client.role, tool_name, &profile)
@@ -590,6 +679,14 @@ impl GatewayServer {
                     "modules_configured": reg.statuses.len(),
                     "modules_running": running_modules,
                     "downstream_tools": reg.tool_routes.len(),
+                    "hosts": self.runtime.config.snapshot().hosts.iter().map(|h| json!({
+                        "name": h.name,
+                        "local": h.local,
+                        "default": h.default,
+                        "default_vault": h.default_vault,
+                        "routable_modules": h.module_commands.keys().collect::<Vec<_>>()
+                    })).collect::<Vec<_>>(),
+                    "default_target_pc": self.runtime.config.snapshot().default_host().map(|h| h.name.clone()),
                     "stats": self.runtime.store.stats().ok()
                 })))
             }
@@ -735,7 +832,11 @@ impl GatewayServer {
                     enabled: true,
                     env: Default::default(),
                 });
-                let changed = self.runtime.registry.sync_modules(&modules).await;
+                let changed = self
+                    .runtime
+                    .registry
+                    .sync_modules(&modules, &self.runtime.config.snapshot().hosts)
+                    .await;
                 if changed {
                     self.runtime.broadcast_tool_list_changed().await;
                 }
@@ -789,7 +890,11 @@ impl GatewayServer {
                     .filter(|m| m.name != name)
                     .cloned()
                     .collect();
-                let changed = self.runtime.registry.sync_modules(&modules).await;
+                let changed = self
+                    .runtime
+                    .registry
+                    .sync_modules(&modules, &self.runtime.config.snapshot().hosts)
+                    .await;
                 if changed {
                     self.runtime.broadcast_tool_list_changed().await;
                 }
@@ -816,7 +921,7 @@ impl GatewayServer {
                             "name": r.tool.name,
                             "module": r.module_name,
                             "profile": r.profile,
-                            "description": r.tool.description
+                            "description": self.expose_tool(r).description
                         }));
                     }
                 }
@@ -840,19 +945,21 @@ impl GatewayServer {
                         None,
                     ));
                 }
-                let val = serde_json::to_value(&route.tool)
+                let val = serde_json::to_value(self.expose_tool(route))
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
                 Ok(CallToolResult::structured(val))
             }
             other => {
-                let args = if args_map.is_empty() {
+                let mut downstream_args = args_map;
+                downstream_args.remove("target_pc");
+                let args = if downstream_args.is_empty() {
                     None
                 } else {
-                    Some(args_map)
+                    Some(downstream_args)
                 };
                 self.runtime
                     .registry
-                    .call_downstream(other, args)
+                    .call_downstream(other, args, selected_host.as_ref())
                     .await
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))
             }
@@ -926,7 +1033,7 @@ impl ServerHandler for GatewayServer {
                 )
                 .unwrap_or(false)
             {
-                allowed_tools.push(route.tool.clone());
+                allowed_tools.push(self.expose_tool(route));
             }
         }
         Ok(ListToolsResult::with_all_items(allowed_tools))

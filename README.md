@@ -38,6 +38,19 @@ runtime (also remove it from the config file to survive restart). The
 local recovery CLI mirrors these (`admin revoke --mode`, `admin
 remove-callback`, `admin audit --client-id/--tool-name/--outcome`).
 
+## Remote PC routing (`target_pc`)
+
+Register execution hosts with `[[hosts]]` in the gateway TOML (see
+`config/gateway.example.toml`). `joons-files` and `joons-obsidian` tools
+then accept `target_pc` (for example `JOONS-BRAIN`, `JOONS-DSKT`,
+`JOONS-SOUL`, `JOONS-LAPTOP`, `JOONS-FRANKFURT`, or the local Seattle
+host). The host marked `default = true` is used when the caller omits
+`target_pc`. The gateway executes the same module on the selected PC
+over SSH stdio MCP using the configured SSH alias and per-host module
+command, injects the host `default_vault` into Obsidian tools when the
+caller omits `vault`, binds the selected PC into the approval ticket
+and audit record, and never falls back to another PC on failure.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
