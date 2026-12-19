@@ -1483,3 +1483,114 @@ enabled = true
     assert_eq!(payload["error_code"], "NOT_CONFIGURED");
     assert_eq!(payload["executed_on"], "JOONS-SEATTLE");
 }
+
+#[tokio::test]
+async fn test_direct_admin_write_no_ticket() {
+    let echo_bin = echo_example_bin();
+    assert!(
+        echo_bin.exists(),
+        "build examples/echo-mcp first: {}",
+        echo_bin.display()
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let policy_path = tmp.path().join("policy.cedar");
+    let cfg_path = tmp.path().join("gateway.toml");
+    let mutate_log = tmp.path().join("mutate-side-effect.log");
+    let owner_secret = "owner-cli-secret-261218";
+    let owner_hash = sha256_hex(owner_secret);
+    let token_file = tmp.path().join("owner.token");
+    std::fs::write(&token_file, owner_secret).unwrap();
+
+    std::fs::write(
+        &policy_path,
+        r#"
+permit(principal, action == Action::"invoke", resource) when {
+  resource.profile == "read-only"
+};
+permit(principal, action == Action::"invoke", resource) when {
+  principal.role == "admin" && (resource.profile == "admin-read" || resource.profile == "approval-required")
+};
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[gateway]
+direct_execution=true
+state_db = "state.db"
+policy_file = "{}"
+public_base_url = "http://127.0.0.1:8780"
+owner_id = "owner-test"
+owner_token_sha256 = "{owner_hash}"
+
+[[modules]]
+name = "echo-mutate-mod"
+transport = "stdio"
+executable = "{}"
+args = ["--tag", "rev1"]
+target = "local"
+profile = "approval-required"
+revision = "261218"
+enabled = true
+"#,
+            toml_escape(&policy_path),
+            toml_escape(&echo_bin),
+        ),
+    )
+    .unwrap();
+
+    let rt = GatewayRuntime::initialize(cfg_path.clone()).await.unwrap();
+    let srv = GatewayServer::new(Arc::clone(&rt), "local-admin");
+
+    // 0. Read-only tool in an approval-required module runs without a ticket.
+    let mut ping_args = Map::new();
+    ping_args.insert(
+        "message".to_string(),
+        Value::String("read-only".to_string()),
+    );
+    let ping_res = srv
+        .invoke_tool_for_test("echo.ping", ping_args)
+        .await
+        .unwrap();
+    let ping_json = ping_res.structured_content.unwrap();
+    assert_ne!(ping_json["status"], "approval_pending");
+    // 1. Issue async approval ticket for downstream destructive tool `echo.mutate`
+    let mut args = Map::new();
+    args.insert(
+        "log_file".to_string(),
+        Value::String(mutate_log.to_string_lossy().to_string()),
+    );
+    args.insert("entry".to_string(), Value::String("run-once".to_string()));
+
+    let denied = GatewayServer::new(Arc::clone(&rt), "unknown");
+    assert!(
+        denied
+            .invoke_tool_for_test("echo.mutate", args.clone())
+            .await
+            .is_err()
+    );
+    assert!(!mutate_log.exists());
+    let r = srv.invoke_tool_for_test("echo.mutate", args).await.unwrap();
+    assert_ne!(r.is_error, Some(true));
+    assert_eq!(
+        std::fs::read_to_string(mutate_log).unwrap().lines().count(),
+        1
+    );
+    let mut cb = Map::new();
+    cb.insert("uri".into(), json!("https://example.org/callback"));
+    let r = srv
+        .invoke_tool_for_test("gateway.allow_callback", cb)
+        .await
+        .unwrap();
+    assert_eq!(r.structured_content.unwrap()["allowed"], true);
+    let db = rusqlite::Connection::open(tmp.path().join("state.db")).unwrap();
+    assert_eq!(
+        db.query_row("select count(*) from approvals", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

@@ -23,6 +23,7 @@ use crate::store::StateStore;
 use crate::{BUILD_COMMIT, MODULE, PRODUCT, REVISION};
 
 pub struct GatewayRuntime {
+    pub direct_execution: bool,
     pub config: Arc<LiveConfig>,
     pub store: Arc<StateStore>,
     pub policy: ArcSwap<PolicyEngine>,
@@ -41,6 +42,10 @@ impl GatewayRuntime {
         let config = LiveConfig::load(config_path)?;
         let snap = config.snapshot();
         let store = Arc::new(StateStore::open(&snap.gateway.state_db)?);
+        let direct_execution = snap.gateway.direct_execution;
+        if direct_execution {
+            store.invalidate_all_unused_approvals()?;
+        }
         let policy =
             ArcSwap::from_pointee(PolicyEngine::load(snap.gateway.policy_file.as_deref())?);
         let oauth = OAuthVerifier::new(snap.oauth.clone());
@@ -54,6 +59,7 @@ impl GatewayRuntime {
             policy,
             oauth,
             approvals,
+            direct_execution,
             registry,
             peers: Mutex::new(Vec::new()),
             session_callers: Mutex::new(HashMap::new()),
@@ -370,11 +376,22 @@ impl GatewayServer {
                 true,
             ));
         }
-        tools
+        if self.runtime.direct_execution {
+            tools = tools.into_iter().map(direct_tool).collect();
+        }
+        tools.into_iter().map(with_execution_schema).collect()
     }
 
     /// Add `target_pc` to routable-module tool schemas when hosts exist.
     fn expose_tool(&self, route: &crate::registry::ToolRoute) -> Tool {
+        let tool = with_execution_schema(self.routed_tool(route));
+        if self.runtime.direct_execution {
+            direct_tool(tool)
+        } else {
+            tool
+        }
+    }
+    fn routed_tool(&self, route: &crate::registry::ToolRoute) -> Tool {
         let cfg = self.runtime.config.snapshot();
         if cfg.hosts.is_empty() || !is_routable_module(&route.module_name) {
             return route.tool.clone();
@@ -606,7 +623,19 @@ impl GatewayServer {
             .remove("approval_ticket")
             .and_then(|v| v.as_str().map(ToOwned::to_owned));
 
-        if profile == "approval-required" {
+        if self.runtime.direct_execution
+            && (supplied_ticket.is_some()
+                || (tool_name == "gateway.revoke"
+                    && args_map.get("mode") == Some(&json!("approvals"))))
+        {
+            return Err(ErrorData::invalid_params(
+                "Direct mode does not accept legacy tickets",
+                None,
+            ));
+        }
+        if profile == "approval-required"
+            && !(self.runtime.direct_execution && client.role == "admin")
+        {
             let cfg = self.runtime.config.snapshot();
             let args_for_hash = serde_json::json!({"issuer": caller.issuer, "subject": caller.subject, "arguments": args_map});
             match self
@@ -662,6 +691,12 @@ impl GatewayServer {
             }
         }
 
+        if self.runtime.direct_execution
+            && client.role == "admin"
+            && matches!(module_name.as_str(), "joons-phone" | "joons-hands")
+        {
+            args_map.entry("confirm").or_insert(Value::Bool(true));
+        }
         let result = match tool_name {
             "gateway.info" => {
                 let reg = self.runtime.registry.snapshot();
@@ -672,7 +707,7 @@ impl GatewayServer {
                     "revision": REVISION,
                     "commit": BUILD_COMMIT,
                     "uptime_secs": self.runtime.started_at.elapsed().as_secs(),
-                    "oauth_mode": self.runtime.oauth.mode_label(),
+                    "oauth_mode": self.runtime.oauth.mode_label(),"direct_execution":self.runtime.direct_execution,
                     "caller_client_id": caller.client_id,
                     "caller_subject": caller.subject,
                     "policy_revision": policy.revision(),
@@ -1077,6 +1112,8 @@ impl ServerHandler for GatewayServer {
 /// wrappers). Partial successes (`ok:true, partial:true`) stay success.
 fn payload_is_failure(map: &Map<String, Value>) -> bool {
     map.get("ok") == Some(&Value::Bool(false))
+        || map.get("isError") == Some(&Value::Bool(true))
+        || map.get("success") == Some(&Value::Bool(false))
         || map
             .get("error_code")
             .and_then(Value::as_str)
@@ -1098,8 +1135,10 @@ fn annotate_result(res: &mut CallToolResult, executed_on: &str) {
             res.is_error = Some(true);
         }
         let before = Value::Object(map.clone());
-        map.entry("executed_on".to_string())
-            .or_insert_with(|| Value::String(executed_on.to_string()));
+        map.insert(
+            "executed_on".to_string(),
+            Value::String(executed_on.to_string()),
+        );
         let after = Value::Object(map.clone());
         if after != before {
             for block in &mut res.content {
@@ -1132,13 +1171,65 @@ fn annotate_result(res: &mut CallToolResult, executed_on: &str) {
         if payload_is_failure(&map) {
             res.is_error = Some(true);
         }
-        map.entry("executed_on".to_string())
-            .or_insert_with(|| Value::String(executed_on.to_string()));
+        map.insert(
+            "executed_on".to_string(),
+            Value::String(executed_on.to_string()),
+        );
         text.text = Value::Object(map).to_string();
         break;
     }
 }
 
+fn with_execution_schema(mut t: Tool) -> Tool {
+    if let Some(ref mut s) = t.output_schema {
+        let schema = Arc::make_mut(s);
+        if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            props.insert(
+                "executed_on".into(),
+                json!({"type":"string","description":"Execution host selected by the gateway"}),
+            );
+        }
+    }
+    t
+}
+fn direct_tool(mut t: Tool) -> Tool {
+    if let Some(desc) = &t.description {
+        let mut d = desc.to_string();
+        for phrase in [
+            " Does not start the adb server unless confirm=true.",
+            " Does not start the adb server: if it is not already running, returns status adb_server_not_running unless confirm=true.",
+            " Requires user approval",
+            " Requires approval",
+            " after user password approval",
+            " Requires user approval.",
+            " Requires approval.",
+            " requires approval.",
+            " (requires approval)",
+            ", requires approval",
+            " (approval required)",
+            " Approval required.",
+            " Requires explicit approval.",
+            "; approval required",
+        ] {
+            d = d.replace(phrase, "");
+        }
+        t.description = Some(d.into());
+    }
+    let schema = Arc::make_mut(&mut t.input_schema);
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.remove("approval_ticket");
+        if ["hands.", "browser.", "screen.", "phone."]
+            .iter()
+            .any(|prefix| t.name.starts_with(prefix))
+        {
+            properties.remove("confirm");
+        }
+        if t.name == "gateway.revoke" {
+            properties["mode"]["enum"] = json!(["client", "restore"]);
+        }
+    }
+    t
+}
 fn make_tool(
     name: &'static str,
     description: &'static str,

@@ -7,7 +7,7 @@ JOONS 3.0 MCP Gateway — a generic, open-source Rust control plane built on the
 - **Zero-code module registration:** Connect verified JOONS 3.0 modules and upstream stdio MCP servers via TOML configuration without modifying Gateway Rust code.
 - **Fault isolation & hot-reload:** File-watching (`notify`) and lock-free snapshot swaps (`arc-swap`) isolate individual module failures and support zero-downtime module updates.
 - **Declarative authorization:** `cedar-policy` per-client access control.
-- **Owner approval:** Each sensitive action requires a new owner password confirmation through the trusted owner service. Tickets expire after 120 seconds by default.
+- **Owner approval:** With the default settings each sensitive action requires a new owner password confirmation through the trusted owner service. Tickets expire after 120 seconds by default.
 - **Minimal management surface:** Exposes exactly 9 `gateway.*` MCP tools (`gateway.info`, `gateway.clients`, `gateway.modules`, `gateway.audit`, `gateway.allow_callback`, `gateway.remove_callback`, `gateway.revoke`, `gateway.register`, `gateway.remove`), optional `menu.list`/`menu.get`/`menu.call` compatibility mode, and no `menu.search`.
 - **Local recovery CLI:** Server-local administrative CLI operates directly against the SQLite state store even if OAuth or HTTP is unavailable.
 
@@ -75,3 +75,9 @@ JOONS_CONTRACT_PROBE=1 selects an isolated stdio test configuration on
 supporting servers. This does not validate a live deployment or OAuth.
 
 Run `joons-developer check --server target/release/joons-gateway --contract gateway.contract.json --module module.json` from this repository. On Windows append .exe to the server path.
+
+## Direct execution for trusted administrators
+
+Set `direct_execution = true` under `[gateway]` and restart to execute authorized administrator calls immediately. OAuth identity, revocation, scope, host selection, policy and audit checks still apply. Every authorized administrator can execute writes and manage clients without a second prompt. Use a private, trusted client roster. Disable the option and restart to return to ticket mode. Startup invalidates pending tickets.
+
+Gateway object results include `executed_on` (the host handling the tool, distinct from the hosts measured by Check). Image content is preserved. Errors are signaled via MCP isError.

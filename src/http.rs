@@ -64,19 +64,20 @@ pub fn build_router(runtime: Arc<GatewayRuntime>) -> Router {
                 oauth_bearer_guard,
             ));
 
-    Router::new()
-        .route("/healthz", get(healthz))
-        .route(
-            "/.well-known/oauth-protected-resource",
-            get(oauth_protected_resource),
-        )
-        .route("/approvals/{ticket_id}", get(get_approval_status))
-        .route(
-            "/approvals/{ticket_id}/approve",
-            post(approve_from_owner_service),
-        )
-        .merge(protected_mcp)
-        .with_state(runtime)
+    let base = Router::new().route("/healthz", get(healthz)).route(
+        "/.well-known/oauth-protected-resource",
+        get(oauth_protected_resource),
+    );
+    let base = if runtime.direct_execution {
+        base
+    } else {
+        base.route("/approvals/{ticket_id}", get(get_approval_status))
+            .route(
+                "/approvals/{ticket_id}/approve",
+                post(approve_from_owner_service),
+            )
+    };
+    base.merge(protected_mcp).with_state(runtime)
 }
 
 async fn oauth_bearer_guard(

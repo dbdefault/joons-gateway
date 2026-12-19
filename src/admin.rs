@@ -229,7 +229,7 @@ pub fn run_admin(config_path: &Path, cmd: AdminCommand) -> Result<(), GatewayErr
             owner_token_file,
             approval_method,
         } => {
-            if owner_id != cfg.gateway.owner_id {
+            if cfg.gateway.direct_execution || owner_id != cfg.gateway.owner_id {
                 let _ = store.record_audit(
                     &owner_id,
                     "admin.approve_local",

@@ -27,6 +27,9 @@ pub struct GatewayFileConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewaySection {
+    /// Startup-only. Skip per-operation tickets for authorized administrators.
+    #[serde(default)]
+    pub direct_execution: bool,
     #[serde(default = "default_state_db")]
     pub state_db: PathBuf,
     #[serde(default)]
@@ -48,6 +51,7 @@ pub struct GatewaySection {
 impl Default for GatewaySection {
     fn default() -> Self {
         Self {
+            direct_execution: false,
             state_db: default_state_db(),
             policy_file: None,
             public_base_url: default_public_base_url(),

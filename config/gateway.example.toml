@@ -1,4 +1,5 @@
 [gateway]
+direct_execution = false
 state_db = "./gateway-state.db"
 policy_file = "./policies.example.cedar"
 # In OAuth-disabled dev mode, public_base_url MUST stay localhost/127.0.0.1.
