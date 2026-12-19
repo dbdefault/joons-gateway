@@ -361,7 +361,20 @@ impl GatewayServer {
                     (
                         route.module_name.clone(),
                         route.target.clone(),
-                        route.profile.clone(),
+                        if route.profile == "approval-required"
+                            && route
+                                .tool
+                                .annotations
+                                .as_ref()
+                                .and_then(|a| a.read_only_hint)
+                                .unwrap_or(false)
+                        {
+                            // Read-only tools run without an approval ticket;
+                            // only write/control tools need one.
+                            "read-only".to_string()
+                        } else {
+                            route.profile.clone()
+                        },
                         route.revision.clone(),
                     )
                 } else {
