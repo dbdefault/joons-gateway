@@ -44,6 +44,8 @@ pub struct PendingApprovalResponse {
     pub ticket_id: String,
     pub expires_at: i64,
     pub approval_url: String,
+    pub tool_name: String,
+    pub target: String,
     pub message: String,
 }
 
@@ -168,6 +170,8 @@ impl ApprovalManager {
             ticket_id,
             expires_at,
             approval_url,
+            tool_name: tool_name.to_string(),
+            target: target.to_string(),
             message: "Password approval required. Approve the ticket and re-submit the exact same request with approval_ticket.".to_string(),
         }))
     }

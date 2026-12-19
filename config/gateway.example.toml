@@ -103,3 +103,21 @@ target = "local"
 profile = "approval-required"
 revision = "261218"
 enabled = true
+
+# Remote PC routing for joons-files / joons-obsidian tools.
+# Callers pass target_pc (default: the host marked default = true).
+# The gateway runs the same module on that PC over SSH stdio MCP and
+# never falls back to another PC on failure. SSH keys/aliases are
+# operator-managed outside this file.
+[[hosts]]
+name = "JOONS-BRAIN"
+ssh_alias = "joons-brain"
+default = true
+default_vault = 'C:\AI'
+[hosts.module_commands]
+joons-files = 'C:\AI_work\joons3-modules\joons-files.exe'
+joons-obsidian = 'C:\AI_work\joons3-modules\joons-obsidian.exe'
+
+[[hosts]]
+name = "JOONS-SEATTLE"
+local = true

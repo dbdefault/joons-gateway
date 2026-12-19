@@ -20,6 +20,9 @@ pub struct GatewayFileConfig {
     pub ntfy: NtfySection,
     #[serde(default)]
     pub modules: Vec<ModuleConfig>,
+    /// Remote PCs that routable modules (Files/Obsidian) can execute on.
+    #[serde(default)]
+    pub hosts: Vec<HostConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +121,42 @@ pub struct ModuleConfig {
     pub env: BTreeMap<String, String>,
 }
 
+/// One registered execution host for `target_pc` routing.
+///
+/// The gateway never falls back to another host: if the selected host is
+/// unreachable or has no command for the module, the call fails naming that
+/// host. `local = true` means the module instance already running beside
+/// the gateway; every other host is reached over SSH stdio MCP using the
+/// operator-managed SSH config/alias (keys stay outside this file).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostConfig {
+    pub name: String,
+    #[serde(default)]
+    pub ssh_alias: String,
+    #[serde(default)]
+    pub ssh_config: Option<PathBuf>,
+    #[serde(default)]
+    pub local: bool,
+    #[serde(default)]
+    pub default: bool,
+    /// Vault folder injected into Obsidian tools when the caller omits it.
+    #[serde(default)]
+    pub default_vault: Option<String>,
+    /// Module name -> executable path on this host (fixed `serve` argument).
+    #[serde(default)]
+    pub module_commands: BTreeMap<String, String>,
+}
+
+/// Modules whose tools accept `target_pc`.
+pub fn is_routable_module(module_name: &str) -> bool {
+    matches!(module_name, "joons-files" | "joons-obsidian")
+}
+
+pub fn normalize_host_name(name: &str) -> String {
+    let upper = name.trim().to_ascii_uppercase();
+    upper.strip_prefix("JOONS-").unwrap_or(&upper).to_string()
+}
+
 fn default_transport() -> String {
     "stdio".to_string()
 }
@@ -175,6 +214,43 @@ impl GatewayFileConfig {
         Ok(cfg)
     }
 
+    pub fn default_host(&self) -> Option<&HostConfig> {
+        self.hosts.iter().find(|h| h.default)
+    }
+
+    /// Resolve a caller-supplied `target_pc` (or the configured default).
+    /// Returns `None` only when no hosts are configured (legacy local mode).
+    pub fn resolve_host(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Option<HostConfig>, GatewayError> {
+        if self.hosts.is_empty() {
+            return Ok(None);
+        }
+        let host = match requested.map(str::trim).filter(|v| !v.is_empty()) {
+            Some(name) => {
+                let wanted = normalize_host_name(name);
+                self.hosts
+                    .iter()
+                    .find(|h| normalize_host_name(&h.name) == wanted)
+                    .ok_or_else(|| {
+                        GatewayError::InvalidRequest(format!(
+                            "unknown target_pc '{name}'; registered hosts: {}",
+                            self.hosts
+                                .iter()
+                                .map(|h| h.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ))
+                    })?
+            }
+            None => self.default_host().ok_or_else(|| {
+                GatewayError::Config("hosts configured but none marked default".to_string())
+            })?,
+        };
+        Ok(Some(host.clone()))
+    }
+
     pub fn validate(&self) -> Result<(), GatewayError> {
         if self.gateway.approval_ttl_secs == 0 || self.gateway.approval_ttl_secs > 600 {
             return Err(GatewayError::Config(
@@ -185,6 +261,51 @@ impl GatewayFileConfig {
             return Err(GatewayError::Config(
                 "gateway.owner_id cannot be empty".to_string(),
             ));
+        }
+        if !self.hosts.is_empty() {
+            let defaults = self.hosts.iter().filter(|h| h.default).count();
+            if defaults != 1 {
+                return Err(GatewayError::Config(format!(
+                    "exactly one host must be marked default (found {defaults})"
+                )));
+            }
+            let mut host_seen = std::collections::HashSet::new();
+            for h in &self.hosts {
+                if h.name.trim().is_empty() {
+                    return Err(GatewayError::Config("host name cannot be empty".into()));
+                }
+                if !host_seen.insert(normalize_host_name(&h.name)) {
+                    return Err(GatewayError::Config(format!(
+                        "duplicate host name '{}'",
+                        h.name
+                    )));
+                }
+                if !h.local && h.ssh_alias.trim().is_empty() {
+                    return Err(GatewayError::Config(format!(
+                        "remote host '{}' needs ssh_alias (or local = true)",
+                        h.name
+                    )));
+                }
+                if h.ssh_alias
+                    .chars()
+                    .any(|c| c.is_whitespace() || "\"'`;|&<>$".contains(c))
+                {
+                    return Err(GatewayError::Config(format!(
+                        "host '{}' ssh_alias contains unsafe characters",
+                        h.name
+                    )));
+                }
+                for (module, command) in &h.module_commands {
+                    if command.trim().is_empty()
+                        || command.chars().any(|c| "\"'`;|&<>$\n\r".contains(c))
+                    {
+                        return Err(GatewayError::Config(format!(
+                            "host '{}' module '{}' command is empty or unsafe",
+                            h.name, module
+                        )));
+                    }
+                }
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for m in &self.modules {
@@ -305,5 +426,61 @@ impl LiveConfig {
                 ))
             })?;
         Ok(watcher)
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    fn cfg() -> GatewayFileConfig {
+        toml::from_str(
+            r#"
+[[hosts]]
+name = "JOONS-BRAIN"
+ssh_alias = "joons-brain"
+default = true
+default_vault = 'C:\AI'
+[hosts.module_commands]
+joons-files = 'C:\AI_work\joons3-modules\joons-files.exe'
+joons-obsidian = 'C:\AI_work\joons3-modules\joons-obsidian.exe'
+
+[[hosts]]
+name = "JOONS-SEATTLE"
+local = true
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn host_default_and_alias_resolution() {
+        let cfg = cfg();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.resolve_host(None).unwrap().unwrap().name, "JOONS-BRAIN");
+        assert_eq!(
+            cfg.resolve_host(Some("brain")).unwrap().unwrap().name,
+            "JOONS-BRAIN"
+        );
+        assert_eq!(
+            cfg.resolve_host(Some("JOONS-SEATTLE"))
+                .unwrap()
+                .unwrap()
+                .name,
+            "JOONS-SEATTLE"
+        );
+        assert!(cfg.resolve_host(Some("JOONS-NOPE")).is_err());
+    }
+
+    #[test]
+    fn host_validation_rejects_unsafe_command_and_two_defaults() {
+        let mut bad = cfg();
+        bad.hosts[0]
+            .module_commands
+            .insert("joons-files".into(), "x.exe; rm -rf".into());
+        assert!(bad.validate().is_err());
+        let mut bad2 = cfg();
+        bad2.hosts[1].default = true;
+        assert!(bad2.validate().is_err());
     }
 }
