@@ -104,7 +104,7 @@ profile = "approval-required"
 revision = "261218"
 enabled = true
 
-# Remote PC routing for joons-files / joons-obsidian tools.
+# Remote PC routing for joons-files / joons-obsidian / joons-hands / joons-phone / joons-exec tools.
 # Callers pass target_pc (default: the host marked default = true).
 # The gateway runs the same module on that PC over SSH stdio MCP and
 # never falls back to another PC on failure. SSH keys/aliases are
@@ -117,6 +117,9 @@ default_vault = 'C:\AI'
 [hosts.module_commands]
 joons-files = 'C:\AI_work\joons3-modules\joons-files.exe'
 joons-obsidian = 'C:\AI_work\joons3-modules\joons-obsidian.exe'
+joons-hands = 'C:\AI_work\joons3-modules\joons-hands.exe'
+joons-phone = 'C:\AI_work\joons3-modules\joons-phone.exe'
+joons-exec = 'C:\AI_work\joons3-modules\joons-exec.exe'
 
 [[hosts]]
 name = "JOONS-SEATTLE"
