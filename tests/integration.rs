@@ -1422,3 +1422,64 @@ jwks_uri = "http://{jwks_addr}/jwks.json"
     gw_task.abort();
     jwks_task.abort();
 }
+
+#[tokio::test]
+async fn test_image_content_preserved_and_failure_is_mcp_error() {
+    let echo_bin = echo_example_bin();
+    assert!(echo_bin.exists());
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("gateway.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[gateway]
+state_db = "state.db"
+public_base_url = "http://127.0.0.1:8780"
+owner_id = "owner-test"
+
+[[modules]]
+name = "echo-example"
+transport = "stdio"
+executable = "{}"
+args = ["--tag", "img1"]
+target = "local"
+profile = "read-only"
+revision = "261218"
+enabled = true
+"#,
+            toml_escape(&echo_bin)
+        ),
+    )
+    .unwrap();
+    let rt = GatewayRuntime::initialize(cfg_path).await.unwrap();
+    let srv = GatewayServer::new(Arc::clone(&rt), "local-admin");
+
+    let img = srv
+        .invoke_tool_for_test("echo.image", Map::new())
+        .await
+        .unwrap();
+    assert_ne!(img.is_error, Some(true));
+    assert_eq!(img.content.len(), 2, "text + image blocks both kept");
+    let image = img.content[1].as_image().expect("image block preserved");
+    assert_eq!(image.data, "aGVsbG8=");
+    assert_eq!(image.mime_type, "image/png");
+    assert_eq!(
+        img.structured_content.unwrap()["executed_on"],
+        "JOONS-SEATTLE"
+    );
+
+    let fail = srv
+        .invoke_tool_for_test("echo.fail", Map::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        fail.is_error,
+        Some(true),
+        "ok:false must surface as isError"
+    );
+    let text = fail.content[0].as_text().unwrap().text.clone();
+    let payload: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(payload["error_code"], "NOT_CONFIGURED");
+    assert_eq!(payload["executed_on"], "JOONS-SEATTLE");
+}
