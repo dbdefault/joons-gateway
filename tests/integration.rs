@@ -354,6 +354,18 @@ enabled = true
     let rt = GatewayRuntime::initialize(cfg_path.clone()).await.unwrap();
     let srv = GatewayServer::new(Arc::clone(&rt), "local-admin");
 
+    // 0. Read-only tool in an approval-required module runs without a ticket.
+    let mut ping_args = Map::new();
+    ping_args.insert(
+        "message".to_string(),
+        Value::String("read-only".to_string()),
+    );
+    let ping_res = srv
+        .invoke_tool_for_test("echo.ping", ping_args)
+        .await
+        .unwrap();
+    let ping_json = ping_res.structured_content.unwrap();
+    assert_ne!(ping_json["status"], "approval_pending");
     // 1. Issue async approval ticket for downstream destructive tool `echo.mutate`
     let mut args = Map::new();
     args.insert(
