@@ -20,7 +20,7 @@ pub struct GatewayFileConfig {
     pub ntfy: NtfySection,
     #[serde(default)]
     pub modules: Vec<ModuleConfig>,
-    /// Remote PCs that routable modules (Files/Obsidian) can execute on.
+    /// Remote PCs that routable modules (Files/Obsidian/Hands/Phone/Exec) can execute on.
     #[serde(default)]
     pub hosts: Vec<HostConfig>,
 }
@@ -149,7 +149,10 @@ pub struct HostConfig {
 
 /// Modules whose tools accept `target_pc`.
 pub fn is_routable_module(module_name: &str) -> bool {
-    matches!(module_name, "joons-files" | "joons-obsidian")
+    matches!(
+        module_name,
+        "joons-files" | "joons-obsidian" | "joons-hands" | "joons-phone" | "joons-exec"
+    )
 }
 
 pub fn normalize_host_name(name: &str) -> String {
@@ -470,6 +473,20 @@ local = true
             "JOONS-SEATTLE"
         );
         assert!(cfg.resolve_host(Some("JOONS-NOPE")).is_err());
+    }
+
+    #[test]
+    fn routable_modules_include_hands_phone_exec() {
+        for m in [
+            "joons-files",
+            "joons-obsidian",
+            "joons-hands",
+            "joons-phone",
+            "joons-exec",
+        ] {
+            assert!(is_routable_module(m), "{m}");
+        }
+        assert!(!is_routable_module("joons-search"));
     }
 
     #[test]

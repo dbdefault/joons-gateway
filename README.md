@@ -41,7 +41,7 @@ remove-callback`, `admin audit --client-id/--tool-name/--outcome`).
 ## Remote PC routing (`target_pc`)
 
 Register execution hosts with `[[hosts]]` in the gateway TOML (see
-`config/gateway.example.toml`). `joons-files` and `joons-obsidian` tools
+`config/gateway.example.toml`). `joons-files`, `joons-obsidian`, `joons-hands`, `joons-phone` and `joons-exec` tools
 then accept `target_pc` (for example `JOONS-BRAIN`, `JOONS-DSKT`,
 `JOONS-SOUL`, `JOONS-LAPTOP`, `JOONS-FRANKFURT`, or the local Seattle
 host). The host marked `default = true` is used when the caller omits

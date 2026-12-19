@@ -373,7 +373,7 @@ impl GatewayServer {
         tools
     }
 
-    /// Add `target_pc` to Files/Obsidian tool schemas when hosts exist.
+    /// Add `target_pc` to routable-module tool schemas when hosts exist.
     fn expose_tool(&self, route: &crate::registry::ToolRoute) -> Tool {
         let cfg = self.runtime.config.snapshot();
         if cfg.hosts.is_empty() || !is_routable_module(&route.module_name) {
@@ -541,7 +541,7 @@ impl GatewayServer {
         }
 
         let (module_name, mut target, profile, revision) = self.resolve_profile(tool_name);
-        // Remote PC routing for Files/Obsidian. The selected host is bound
+        // Remote PC routing for Files/Obsidian/Hands/Phone/Exec. The selected host is bound
         // into the approval hash and audit target; failure never falls back.
         let mut selected_host: Option<HostConfig> = None;
         {
@@ -576,7 +576,7 @@ impl GatewayServer {
                 selected_host = Some(host);
             } else if args_map.contains_key("target_pc") {
                 return Err(ErrorData::invalid_params(
-                    "target_pc is only supported for joons-files and joons-obsidian tools",
+                    "target_pc is only supported for joons-files, joons-obsidian, joons-hands, joons-phone and joons-exec tools",
                     None,
                 ));
             }
