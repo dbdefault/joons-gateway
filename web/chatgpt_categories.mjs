@@ -84,6 +84,15 @@ const compactArgs = schema => {
     if (Array.isArray(prop.enum)) type += ":" + prop.enum.join("|");
     args[name] = type;
   }
+  for (const variant of schema?.oneOf || []) {
+    for (const [name, prop] of Object.entries(variant.properties || {})) {
+      if (prop && typeof prop.const === "string") {
+        const values = new Set((args[name]?.split(":")[1] || "").split("|").filter(Boolean));
+        values.add(prop.const);
+        args[name] = "string:" + [...values].join("|");
+      } else args[name] ??= prop?.type || "any";
+    }
+  }
   return args;
 };
 

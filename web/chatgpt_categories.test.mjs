@@ -62,3 +62,15 @@ test("compact args keep type, enum and required", () => {
   assert.deepEqual(entry.args, { command: "string", target_pc: "string:JOONS-BRAIN|JOONS-SEATTLE" });
   assert.deepEqual(entry.required, ["command"]);
 });
+
+test("show selectors in oneOf input without marking host id globally required", () => {
+  const inputSchema = { oneOf: [
+    { properties: { scope: { const: "local" } } },
+    { properties: { scope: { const: "host" }, id: { type: "string" } }, required: ["id"] },
+    { properties: { scope: { const: "fleet" } } },
+  ] };
+  const listing = resolveCategoryCall("joons_check", {}, { tools: [{ name: "check.status", inputSchema }] });
+  const [entry] = Object.values(listing.result.structuredContent.groups).flat();
+  assert.deepEqual(entry.args, { scope: "string:local|host|fleet", id: "string" });
+  assert.equal(entry.required, undefined);
+});
