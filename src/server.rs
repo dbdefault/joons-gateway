@@ -236,7 +236,10 @@ impl GatewayServer {
                 json!({
                     "type": "object",
                     "properties": {
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                        "client_id": { "type": "string" },
+                        "tool_name": { "type": "string" },
+                        "outcome": { "type": "string", "enum": ["ok", "denied", "approval_pending", "error"] }
                     },
                     "additionalProperties": false
                 }),
@@ -265,6 +268,7 @@ impl GatewayServer {
                     "type": "object",
                     "properties": {
                         "client_id": { "type": "string", "minLength": 1 },
+                        "mode": { "type": "string", "enum": ["client", "approvals", "restore"] },
                         "approval_ticket": { "type": "string" }
                     },
                     "required": ["client_id"],
@@ -287,6 +291,36 @@ impl GatewayServer {
                         "target": { "type": "string" },
                         "profile": { "type": "string" },
                         "revision": { "type": "string" },
+                        "approval_ticket": { "type": "string" }
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }),
+                false,
+                true,
+            ),
+            make_tool(
+                "gateway.remove_callback",
+                "Remove an allowed OAuth callback URI after user password approval.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "uri": { "type": "string", "minLength": 1 },
+                        "approval_ticket": { "type": "string" }
+                    },
+                    "required": ["uri"],
+                    "additionalProperties": false
+                }),
+                false,
+                true,
+            ),
+            make_tool(
+                "gateway.remove",
+                "Remove a registered MCP module from the gateway after user password approval.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "minLength": 1 },
                         "approval_ticket": { "type": "string" }
                     },
                     "required": ["name"],
@@ -350,7 +384,11 @@ impl GatewayServer {
                 "admin-read".to_string(),
                 REVISION.to_string(),
             ),
-            "gateway.allow_callback" | "gateway.revoke" | "gateway.register" => (
+            "gateway.allow_callback"
+            | "gateway.remove_callback"
+            | "gateway.revoke"
+            | "gateway.register"
+            | "gateway.remove" => (
                 "gateway".to_string(),
                 "local".to_string(),
                 "approval-required".to_string(),
@@ -551,7 +589,8 @@ impl GatewayServer {
                     "policy_revision": policy.revision(),
                     "modules_configured": reg.statuses.len(),
                     "modules_running": running_modules,
-                    "downstream_tools": reg.tool_routes.len()
+                    "downstream_tools": reg.tool_routes.len(),
+                    "stats": self.runtime.store.stats().ok()
                 })))
             }
             "gateway.clients" => {
@@ -565,8 +604,10 @@ impl GatewayServer {
                     .store
                     .list_callbacks()
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                let activity = self.runtime.store.client_activity().unwrap_or_default();
                 Ok(CallToolResult::structured(json!({
                     "clients": clients,
+                    "activity": activity,
                     "allowed_callbacks": callbacks
                 })))
             }
@@ -585,7 +626,12 @@ impl GatewayServer {
                 let (records, summary) = self
                     .runtime
                     .store
-                    .list_audit(limit)
+                    .list_audit_filtered(
+                        limit,
+                        args_map.get("client_id").and_then(Value::as_str),
+                        args_map.get("tool_name").and_then(Value::as_str),
+                        args_map.get("outcome").and_then(Value::as_str),
+                    )
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
                 Ok(CallToolResult::structured(json!({
                     "summary": summary,
@@ -600,7 +646,7 @@ impl GatewayServer {
                 self.runtime
                     .store
                     .allow_callback(uri, &caller.client_id)
-                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                    .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
                 Ok(CallToolResult::structured(json!({
                     "allowed": true,
                     "uri": uri
@@ -611,14 +657,21 @@ impl GatewayServer {
                     .get("client_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| ErrorData::invalid_params("missing 'client_id'", None))?;
-                let revoked = self
+                let mode = args_map
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("client");
+                let (found, invalidated) = self
                     .runtime
                     .store
-                    .revoke_client(target_client)
-                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                    .revoke_client_mode(target_client, mode)
+                    .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
                 Ok(CallToolResult::structured(json!({
                     "client_id": target_client,
-                    "revoked": revoked
+                    "mode": mode,
+                    "found": found,
+                    "revoked": mode == "client" && found,
+                    "approvals_invalidated": invalidated
                 })))
             }
             "gateway.register" => {
@@ -697,6 +750,53 @@ impl GatewayServer {
                 Ok(CallToolResult::structured(json!({
                     "registered": true,
                     "module": status
+                })))
+            }
+            "gateway.remove_callback" => {
+                let uri = args_map
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ErrorData::invalid_params("missing 'uri'", None))?;
+                let removed = self
+                    .runtime
+                    .store
+                    .remove_callback(uri)
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok(CallToolResult::structured(json!({
+                    "uri": uri,
+                    "removed": removed
+                })))
+            }
+            "gateway.remove" => {
+                let name = args_map
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ErrorData::invalid_params("missing 'name'", None))?
+                    .to_string();
+                let existed = self
+                    .runtime
+                    .registry
+                    .snapshot()
+                    .statuses
+                    .iter()
+                    .any(|s| s.name == name);
+                let modules: Vec<ModuleConfig> = self
+                    .runtime
+                    .config
+                    .snapshot()
+                    .modules
+                    .iter()
+                    .filter(|m| m.name != name)
+                    .cloned()
+                    .collect();
+                let changed = self.runtime.registry.sync_modules(&modules).await;
+                if changed {
+                    self.runtime.broadcast_tool_list_changed().await;
+                }
+                Ok(CallToolResult::structured(json!({
+                    "name": name,
+                    "removed": existed,
+                    "note": "runtime removal; remove from gateway config file to keep it removed after restart"
                 })))
             }
             "menu.list" if self.runtime.config.snapshot().gateway.expose_menu_compat => {

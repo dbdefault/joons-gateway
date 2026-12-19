@@ -57,6 +57,23 @@ pub struct AuditRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientActivity {
+    pub client_id: String,
+    pub active_approvals: i64,
+    pub audit_calls: i64,
+    pub last_seen_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayStats {
+    pub clients: i64,
+    pub clients_revoked: i64,
+    pub allowed_callbacks: i64,
+    pub approvals_pending: i64,
+    pub approvals_approved: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditSummary {
     pub total: i64,
     pub ok: i64,
@@ -239,7 +256,130 @@ impl StateStore {
         Ok(changed > 0)
     }
 
+    pub fn revoke_client_mode(
+        &self,
+        client_id: &str,
+        mode: &str,
+    ) -> Result<(bool, usize), GatewayError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| GatewayError::Storage("lock poisoned".into()))?;
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM clients WHERE client_id = ?1",
+                params![client_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| GatewayError::Storage(e.to_string()))?;
+        if exists == 0 {
+            return Ok((false, 0));
+        }
+        let invalidated = match mode {
+            "approvals" | "client" => conn
+                .execute(
+                    "UPDATE approvals SET status = 'revoked'
+                     WHERE client_id = ?1 AND status IN ('pending', 'approved')",
+                    params![client_id],
+                )
+                .map_err(|e| GatewayError::Storage(e.to_string()))?,
+            "restore" => 0,
+            other => {
+                return Err(GatewayError::Storage(format!(
+                    "unknown revoke mode '{other}'"
+                )));
+            }
+        };
+        match mode {
+            "client" => {
+                conn.execute(
+                    "UPDATE clients SET revoked = 1 WHERE client_id = ?1",
+                    params![client_id],
+                )
+                .map_err(|e| GatewayError::Storage(e.to_string()))?;
+            }
+            "restore" => {
+                conn.execute(
+                    "UPDATE clients SET revoked = 0 WHERE client_id = ?1",
+                    params![client_id],
+                )
+                .map_err(|e| GatewayError::Storage(e.to_string()))?;
+            }
+            _ => {}
+        }
+        Ok((true, invalidated))
+    }
+
+    pub fn remove_callback(&self, uri: &str) -> Result<bool, GatewayError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| GatewayError::Storage("lock poisoned".into()))?;
+        let changed = conn
+            .execute("DELETE FROM allowed_callbacks WHERE uri = ?1", params![uri])
+            .map_err(|e| GatewayError::Storage(e.to_string()))?;
+        Ok(changed > 0)
+    }
+
+    pub fn client_activity(&self) -> Result<Vec<ClientActivity>, GatewayError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| GatewayError::Storage("lock poisoned".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.client_id,
+                        (SELECT COUNT(*) FROM approvals a
+                          WHERE a.client_id = c.client_id
+                            AND a.status IN ('pending', 'approved')
+                            AND a.expires_at >= ?1),
+                        (SELECT COUNT(*) FROM audit_log l WHERE l.client_id = c.client_id),
+                        (SELECT MAX(ts) FROM audit_log l WHERE l.client_id = c.client_id)
+                 FROM clients c ORDER BY c.created_at ASC",
+            )
+            .map_err(|e| GatewayError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![Self::now_unix()], |row| {
+                Ok(ClientActivity {
+                    client_id: row.get(0)?,
+                    active_approvals: row.get(1)?,
+                    audit_calls: row.get(2)?,
+                    last_seen_at: row.get(3)?,
+                })
+            })
+            .map_err(|e| GatewayError::Storage(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| GatewayError::Storage(e.to_string()))
+    }
+
+    pub fn stats(&self) -> Result<GatewayStats, GatewayError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| GatewayError::Storage("lock poisoned".into()))?;
+        conn.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM clients),
+                (SELECT COUNT(*) FROM clients WHERE revoked = 1),
+                (SELECT COUNT(*) FROM allowed_callbacks),
+                (SELECT COUNT(*) FROM approvals WHERE status = 'pending' AND expires_at >= ?1),
+                (SELECT COUNT(*) FROM approvals WHERE status = 'approved' AND expires_at >= ?1)",
+            params![Self::now_unix()],
+            |row| {
+                Ok(GatewayStats {
+                    clients: row.get(0)?,
+                    clients_revoked: row.get(1)?,
+                    allowed_callbacks: row.get(2)?,
+                    approvals_pending: row.get(3)?,
+                    approvals_approved: row.get(4)?,
+                })
+            },
+        )
+        .map_err(|e| GatewayError::Storage(e.to_string()))
+    }
+
     pub fn allow_callback(&self, uri: &str, added_by: &str) -> Result<(), GatewayError> {
+        validate_callback_uri(uri)?;
         let conn = self
             .conn
             .lock()
@@ -477,6 +617,16 @@ impl StateStore {
         &self,
         limit: usize,
     ) -> Result<(Vec<AuditRecord>, AuditSummary), GatewayError> {
+        self.list_audit_filtered(limit, None, None, None)
+    }
+
+    pub fn list_audit_filtered(
+        &self,
+        limit: usize,
+        client_id: Option<&str>,
+        tool_name: Option<&str>,
+        outcome: Option<&str>,
+    ) -> Result<(Vec<AuditRecord>, AuditSummary), GatewayError> {
         let conn = self
             .conn
             .lock()
@@ -484,24 +634,31 @@ impl StateStore {
         let mut stmt = conn
             .prepare(
                 "SELECT id, ts, client_id, tool_name, target, module_name, outcome, ticket_id, latency_ms, detail
-                 FROM audit_log ORDER BY id DESC LIMIT ?1",
+                 FROM audit_log
+                 WHERE (?2 IS NULL OR client_id = ?2)
+                   AND (?3 IS NULL OR tool_name = ?3)
+                   AND (?4 IS NULL OR outcome = ?4)
+                 ORDER BY id DESC LIMIT ?1",
             )
             .map_err(|e| GatewayError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![limit as i64], |row| {
-                Ok(AuditRecord {
-                    id: row.get(0)?,
-                    ts: row.get(1)?,
-                    client_id: row.get(2)?,
-                    tool_name: row.get(3)?,
-                    target: row.get(4)?,
-                    module_name: row.get(5)?,
-                    outcome: row.get(6)?,
-                    ticket_id: row.get(7)?,
-                    latency_ms: row.get(8)?,
-                    detail: row.get(9)?,
-                })
-            })
+            .query_map(
+                params![limit as i64, client_id, tool_name, outcome],
+                |row| {
+                    Ok(AuditRecord {
+                        id: row.get(0)?,
+                        ts: row.get(1)?,
+                        client_id: row.get(2)?,
+                        tool_name: row.get(3)?,
+                        target: row.get(4)?,
+                        module_name: row.get(5)?,
+                        outcome: row.get(6)?,
+                        ticket_id: row.get(7)?,
+                        latency_ms: row.get(8)?,
+                        detail: row.get(9)?,
+                    })
+                },
+            )
             .map_err(|e| GatewayError::Storage(e.to_string()))?;
         let records = rows
             .collect::<Result<Vec<_>, _>>()
@@ -530,5 +687,130 @@ impl StateStore {
             .map_err(|e| GatewayError::Storage(e.to_string()))?;
 
         Ok((records, summary))
+    }
+}
+
+/// Callback URIs must be HTTPS, or HTTP on loopback only (RFC 8252 native-app
+/// practice). Parsing is delegated to the `url` crate; no hand-rolled parser.
+pub fn validate_callback_uri(uri: &str) -> Result<(), GatewayError> {
+    let parsed = url::Url::parse(uri)
+        .map_err(|e| GatewayError::Storage(format!("invalid callback uri: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(GatewayError::Storage(
+            "callback uri must not contain credentials".into(),
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(GatewayError::Storage(
+            "callback uri must not contain a fragment".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| GatewayError::Storage("callback uri has no host".into()))?;
+    let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if loopback => Ok(()),
+        _ => Err(GatewayError::Storage(
+            "callback uri must be https, or http on loopback".into(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store() -> (tempfile::TempDir, StateStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn callback_validation_and_removal() {
+        let (_dir, store) = temp_store();
+        assert!(
+            store
+                .allow_callback("https://example.com/cb", "test")
+                .is_ok()
+        );
+        assert!(
+            store
+                .allow_callback("http://127.0.0.1:33418/", "test")
+                .is_ok()
+        );
+        assert!(
+            store
+                .allow_callback("http://example.com/cb", "test")
+                .is_err()
+        );
+        assert!(
+            store
+                .allow_callback("https://user:pw@example.com/cb", "test")
+                .is_err()
+        );
+        assert!(store.allow_callback("not a uri", "test").is_err());
+        assert!(store.remove_callback("https://example.com/cb").unwrap());
+        assert!(!store.remove_callback("https://example.com/cb").unwrap());
+        assert_eq!(store.list_callbacks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn revoke_modes_and_restore() {
+        let (_dir, store) = temp_store();
+        store.ensure_client("ai-a", "AI A", "admin", "dcr").unwrap();
+        let (found, _) = store.revoke_client_mode("ai-a", "approvals").unwrap();
+        assert!(found);
+        assert!(!store.get_client("ai-a").unwrap().unwrap().revoked);
+        store.revoke_client_mode("ai-a", "client").unwrap();
+        assert!(store.get_client("ai-a").unwrap().unwrap().revoked);
+        store.revoke_client_mode("ai-a", "restore").unwrap();
+        assert!(!store.get_client("ai-a").unwrap().unwrap().revoked);
+        assert!(!store.revoke_client_mode("missing", "client").unwrap().0);
+        assert!(store.revoke_client_mode("ai-a", "bogus").is_err());
+    }
+
+    #[test]
+    fn audit_filters_activity_and_stats() {
+        let (_dir, store) = temp_store();
+        store.ensure_client("ai-a", "AI A", "admin", "dcr").unwrap();
+        store
+            .record_audit(
+                "ai-a",
+                "gateway.info",
+                "local",
+                "gateway",
+                "ok",
+                None,
+                1,
+                "",
+            )
+            .unwrap();
+        store
+            .record_audit(
+                "ai-a",
+                "gateway.revoke",
+                "local",
+                "gateway",
+                "denied",
+                None,
+                1,
+                "",
+            )
+            .unwrap();
+        let (records, _) = store
+            .list_audit_filtered(10, Some("ai-a"), None, Some("denied"))
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].tool_name, "gateway.revoke");
+        let activity = store.client_activity().unwrap();
+        let a = activity.iter().find(|x| x.client_id == "ai-a").unwrap();
+        assert_eq!(a.audit_calls, 2);
+        assert!(a.last_seen_at.is_some());
+        let stats = store.stats().unwrap();
+        assert_eq!(stats.clients_revoked, 0);
+        assert!(stats.clients >= 2);
     }
 }

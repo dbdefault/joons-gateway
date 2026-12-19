@@ -25,14 +25,26 @@ pub enum AdminCommand {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Revoke an AI client immediately (invalidates unused approvals too).
-    Revoke { client_id: String },
+    /// Revoke an AI client (mode: client, approvals, or restore).
+    Revoke {
+        client_id: String,
+        #[arg(long, default_value = "client")]
+        mode: String,
+    },
     /// Allow an OAuth callback URI directly from the local server.
     AllowCallback { uri: String },
+    /// Remove an allowed OAuth callback URI directly from the local server.
+    RemoveCallback { uri: String },
     /// Inspect recent audit records and summary counters.
     Audit {
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[arg(long)]
+        client_id: Option<String>,
+        #[arg(long)]
+        tool_name: Option<String>,
+        #[arg(long)]
+        outcome: Option<String>,
     },
     /// Approve a pending ticket locally with independent owner token verification and audit logging.
     ApproveLocal {
@@ -87,7 +99,8 @@ pub fn run_admin(config_path: &Path, cmd: AdminCommand) -> Result<(), GatewayErr
                     "state_db": cfg.gateway.state_db,
                     "owner_id": cfg.gateway.owner_id,
                     "modules_configured": cfg.modules.len(),
-                    "approval_ttl_secs": cfg.gateway.approval_ttl_secs
+                    "approval_ttl_secs": cfg.gateway.approval_ttl_secs,
+                    "stats": store.stats().ok()
                 }))
                 .unwrap()
             );
@@ -99,6 +112,7 @@ pub fn run_admin(config_path: &Path, cmd: AdminCommand) -> Result<(), GatewayErr
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "clients": clients,
+                    "activity": store.client_activity().unwrap_or_default(),
                     "allowed_callbacks": callbacks
                 }))
                 .unwrap()
@@ -123,8 +137,8 @@ pub fn run_admin(config_path: &Path, cmd: AdminCommand) -> Result<(), GatewayErr
                 .unwrap()
             );
         }
-        AdminCommand::Revoke { client_id } => {
-            let revoked = store.revoke_client(&client_id)?;
+        AdminCommand::Revoke { client_id, mode } => {
+            let (revoked, invalidated) = store.revoke_client_mode(&client_id, &mode)?;
             let _ = store.record_audit(
                 &cfg.gateway.owner_id,
                 "admin.revoke",
@@ -139,7 +153,9 @@ pub fn run_admin(config_path: &Path, cmd: AdminCommand) -> Result<(), GatewayErr
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "client_id": client_id,
-                    "revoked": revoked
+                    "mode": mode,
+                    "found": revoked,
+                    "approvals_invalidated": invalidated
                 }))
                 .unwrap()
             );
@@ -165,8 +181,39 @@ pub fn run_admin(config_path: &Path, cmd: AdminCommand) -> Result<(), GatewayErr
                 .unwrap()
             );
         }
-        AdminCommand::Audit { limit } => {
-            let (records, summary) = store.list_audit(limit)?;
+        AdminCommand::RemoveCallback { uri } => {
+            let removed = store.remove_callback(&uri)?;
+            let _ = store.record_audit(
+                &cfg.gateway.owner_id,
+                "admin.remove_callback",
+                "local",
+                "gateway-cli",
+                "ok",
+                None,
+                0,
+                &format!("removed callback uri={uri}"),
+            );
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "uri": uri,
+                    "removed": removed
+                }))
+                .unwrap()
+            );
+        }
+        AdminCommand::Audit {
+            limit,
+            client_id,
+            tool_name,
+            outcome,
+        } => {
+            let (records, summary) = store.list_audit_filtered(
+                limit,
+                client_id.as_deref(),
+                tool_name.as_deref(),
+                outcome.as_deref(),
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({

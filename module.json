@@ -70,6 +70,14 @@
           },
           "approval_ticket": {
             "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "client",
+              "approvals",
+              "restore"
+            ]
           }
         },
         "required": [
@@ -117,6 +125,50 @@
           },
           "revision": {
             "type": "string"
+          },
+          "approval_ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "gateway.remove_callback",
+      "category": "Gateway/Access",
+      "description": "Remove an allowed OAuth callback URI after user password approval.",
+      "metadata_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "uri": {
+            "type": "string",
+            "minLength": 1
+          },
+          "approval_ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "uri"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "gateway.remove",
+      "category": "Gateway/Registry",
+      "description": "Remove a registered MCP module from the gateway after user password approval.",
+      "metadata_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
           },
           "approval_ticket": {
             "type": "string"

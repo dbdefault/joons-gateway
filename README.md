@@ -8,7 +8,7 @@ JOONS 3.0 MCP Gateway — a generic, open-source Rust control plane built on the
 - **Fault isolation & hot-reload:** File-watching (`notify`) and lock-free snapshot swaps (`arc-swap`) isolate individual module failures and support zero-downtime module updates.
 - **Declarative authorization:** `cedar-policy` per-client access control.
 - **Owner approval:** Each sensitive action requires a new owner password confirmation through the trusted owner service. Tickets expire after 120 seconds by default.
-- **Minimal management surface:** Exposes exactly 7 `gateway.*` MCP tools (`gateway.info`, `gateway.clients`, `gateway.modules`, `gateway.audit`, `gateway.allow_callback`, `gateway.revoke`, `gateway.register`), optional `menu.list`/`menu.get`/`menu.call` compatibility mode, and no `menu.search`.
+- **Minimal management surface:** Exposes exactly 9 `gateway.*` MCP tools (`gateway.info`, `gateway.clients`, `gateway.modules`, `gateway.audit`, `gateway.allow_callback`, `gateway.remove_callback`, `gateway.revoke`, `gateway.register`, `gateway.remove`), optional `menu.list`/`menu.get`/`menu.call` compatibility mode, and no `menu.search`.
 - **Local recovery CLI:** Server-local administrative CLI operates directly against the SQLite state store even if OAuth or HTTP is unavailable.
 
 ## Architecture Decisions
@@ -27,6 +27,16 @@ joons-gateway --config config/gateway.example.toml serve
 # Run HTTP Streamable MCP + async approval web endpoint
 joons-gateway --config config/gateway.example.toml serve-http --listen 127.0.0.1:8780
 ```
+
+Management tools: `gateway.clients` includes per-client activity (active
+approvals, audit call count, last seen) from SQLite aggregates;
+`gateway.audit` filters by client, tool, and outcome; `gateway.revoke`
+supports `mode=client|approvals|restore`; callback URIs are validated with
+the `url` crate (HTTPS, or HTTP on loopback only) and can be removed with
+`gateway.remove_callback`; `gateway.remove` unregisters a module at
+runtime (also remove it from the config file to survive restart). The
+local recovery CLI mirrors these (`admin revoke --mode`, `admin
+remove-callback`, `admin audit --client-id/--tool-name/--outcome`).
 
 ## License
 
