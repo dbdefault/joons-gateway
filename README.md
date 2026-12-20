@@ -1,4 +1,4 @@
-# JOONS Gateway 261218 (`joons-gateway`)
+# JOONS Gateway 261220 (`joons-gateway`)
 
 JOONS 3.0 MCP Gateway — a generic, open-source Rust control plane built on the official `rmcp =3.16.0` SDK.
 
@@ -58,6 +58,20 @@ over SSH stdio MCP using the configured SSH alias and per-host module
 command, injects the host `default_vault` into Obsidian tools when the
 caller omits `vault`, binds the selected PC into the approval ticket
 and audit record, and never falls back to another PC on failure.
+
+### Optional inbox for new notes
+
+Set `notes_inbox = "/path/to/vault/00_Inbox"` on exactly one `[[hosts]]`
+entry, before its module commands. Use an existing writable directory.
+Call `notes.write` with `{"mode":"create","path":"Example.md","content":"Text"}`.
+Without `target_pc` or `vault`, a plain `.md` filename routes to this host
+and folder before approval and audit. Plain text gets a quoted title from
+the filename. Existing frontmatter is passed through; include a `title:`.
+The gateway does not perform synchronization or summarization.
+
+Explicit hosts or vaults, nested paths and append operations retain normal
+routing. For later edits or reads supply the host and vault explicitly.
+Remove `notes_inbox` to restore the original default for all requests.
 
 ## License
 

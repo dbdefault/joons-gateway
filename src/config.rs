@@ -146,6 +146,8 @@ pub struct HostConfig {
     /// Vault folder injected into Obsidian tools when the caller omits it.
     #[serde(default)]
     pub default_vault: Option<String>,
+    #[serde(default)]
+    pub notes_inbox: Option<String>,
     /// Module name -> executable path on this host (fixed `serve` argument).
     #[serde(default)]
     pub module_commands: BTreeMap<String, String>,
@@ -275,6 +277,14 @@ impl GatewayFileConfig {
                 return Err(GatewayError::Config(format!(
                     "exactly one host must be marked default (found {defaults})"
                 )));
+            }
+            let mut inboxes = self.hosts.iter().filter_map(|h| h.notes_inbox.as_deref());
+            if let Some(path) = inboxes.next()
+                && (path.trim().is_empty() || inboxes.next().is_some())
+            {
+                return Err(GatewayError::Config(
+                    "configure a nonempty notes_inbox on one host only".into(),
+                ));
             }
             let mut host_seen = std::collections::HashSet::new();
             for h in &self.hosts {

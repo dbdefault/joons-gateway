@@ -410,26 +410,50 @@ impl GatewayServer {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            obj.insert(
-                "description".into(),
-                Value::String(format!(
-                    "{desc} target_pc selects the PC (default {default_name})."
-                )),
-            );
+            let inbox = cfg
+                .hosts
+                .iter()
+                .find(|h| h.notes_inbox.is_some())
+                .filter(|_| {
+                    route.module_name == "joons-obsidian" && route.tool.name == "notes.write"
+                });
+            let mut desc = format!("{desc} target_pc selects the PC (default {default_name}).");
+            if let Some(host) = inbox {
+                desc.push_str(&format!(
+                    " For a new inbox note on {}, omit both target_pc and vault, use mode=create and a plain filename ending in .md. A missing title header is added to plain text.",
+                    host.name
+                ));
+            }
+            if route.module_name == "joons-files" {
+                let roots = cfg
+                    .hosts
+                    .iter()
+                    .filter_map(files_root_hint)
+                    .collect::<Vec<_>>();
+                if !roots.is_empty() {
+                    desc.push_str(&format!(" Target path examples: {}.", roots.join("; ")));
+                }
+            }
+            obj.insert("description".into(), Value::String(desc));
             if let Some(schema) = obj.get_mut("inputSchema").and_then(Value::as_object_mut) {
+                if inbox.is_some()
+                    && let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut)
+                {
+                    required.retain(|name| name != "vault");
+                }
                 let props = schema
                     .entry("properties".to_string())
                     .or_insert_with(|| Value::Object(Map::new()));
                 if let Some(props) = props.as_object_mut() {
-                    props.insert(
-                        "target_pc".into(),
-                        json!({
-                            "type": "string",
-                            "enum": cfg.hosts.iter().map(|h| h.name.clone()).collect::<Vec<_>>(),
-                            "default": default_name,
-                            "description": "PC to execute on; no fallback to another PC"
-                        }),
-                    );
+                    let mut pc = json!({
+                        "type": "string",
+                        "enum": cfg.hosts.iter().map(|h| h.name.clone()).collect::<Vec<_>>(),
+                        "description": "PC to execute on; no fallback to another PC"
+                    });
+                    if inbox.is_none() {
+                        pc["default"] = json!(default_name);
+                    }
+                    props.insert("target_pc".into(), pc);
                 }
             }
         }
@@ -574,8 +598,9 @@ impl GatewayServer {
                         ));
                     }
                 };
+                let inbox = route_inbox(&cfg, tool_name, &mut args_map);
                 let host = cfg
-                    .resolve_host(requested.as_deref())
+                    .resolve_host(inbox.map(|h| h.name.as_str()).or(requested.as_deref()))
                     .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?
                     .expect("hosts non-empty");
                 target = host.name.clone();
@@ -1180,6 +1205,51 @@ fn annotate_result(res: &mut CallToolResult, executed_on: &str) {
     }
 }
 
+fn route_inbox<'a>(
+    cfg: &'a crate::config::GatewayFileConfig,
+    tool: &str,
+    args: &mut Map<String, Value>,
+) -> Option<&'a HostConfig> {
+    if tool != "notes.write"
+        || args.contains_key("target_pc")
+        || args.contains_key("vault")
+        || args.get("mode")? != "create"
+    {
+        return None;
+    }
+    let title = args.get("path")?.as_str()?.strip_suffix(".md")?;
+    if title.trim().is_empty() || title.contains(['/', '\\', ':']) || title.starts_with('.') {
+        return None;
+    }
+    let host = cfg.hosts.iter().find(|h| h.notes_inbox.is_some())?;
+    let text = args.get("content")?.as_str()?;
+    if text.lines().next() != Some("---") {
+        let body = format!("---\ntitle: {}\n---\n\n{text}", json!(title));
+        args.insert("content".into(), Value::String(body));
+    }
+    args.insert("vault".into(), json!(host.notes_inbox));
+    Some(host)
+}
+
+fn files_root_hint(host: &HostConfig) -> Option<String> {
+    let root = if host.local {
+        if cfg!(windows) {
+            r"Windows C:\"
+        } else {
+            "Linux /"
+        }
+    } else {
+        match host.module_commands.get("joons-files")?.as_bytes() {
+            [b'/', ..] => "Linux /",
+            [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic() => {
+                return Some(format!("{}: Windows {}:\\", host.name, char::from(*drive)));
+            }
+            _ => return None,
+        }
+    };
+    Some(format!("{}: {root}", host.name))
+}
+
 fn with_execution_schema(mut t: Tool) -> Tool {
     if let Some(ref mut s) = t.output_schema {
         let schema = Arc::make_mut(s);
@@ -1268,8 +1338,104 @@ pub async fn serve_stdio(runtime: Arc<GatewayRuntime>) -> Result<(), Box<dyn std
 mod annotate_tests {
     use super::*;
 
+    #[test]
+    fn inbox_only_for_unqualified_new_markdown() {
+        let cfg: crate::config::GatewayFileConfig = toml::from_str(
+            "[[hosts]]\nname='primary'\nlocal=true\nnotes_inbox='/notes/00_Inbox'\n",
+        )
+        .unwrap();
+        let mut args = json!({"mode":"create","path":"new.md","content":"hello"});
+        let host = route_inbox(&cfg, "notes.write", args.as_object_mut().unwrap()).unwrap();
+        assert_eq!(host.name, "primary");
+        assert_eq!(args["vault"], "/notes/00_Inbox");
+        assert_eq!(args["content"], "---\ntitle: \"new\"\n---\n\nhello");
+        for extra in [
+            json!({"mode":"append"}),
+            json!({"vault":"other"}),
+            json!({"target_pc":"other"}),
+            json!({"path":"folder/a.md"}),
+            json!({"path":"..\\a.md"}),
+            json!({"path":"a.txt"}),
+        ] {
+            let mut a = json!({"mode":"create","path":"new.md","content":"hello"});
+            a.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let before = a.clone();
+            assert!(route_inbox(&cfg, "notes.write", a.as_object_mut().unwrap()).is_none());
+            assert_eq!(a, before);
+        }
+    }
+
     fn text_json(block: &ContentBlock) -> Value {
         serde_json::from_str(&block.as_text().unwrap().text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn path_contract_lists_target_roots_in_tool_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.toml");
+        std::fs::write(
+            &path,
+            r#"[gateway]
+state_db = "test.db"
+[[hosts]]
+name = "win"
+default = true
+ssh_alias = "win"
+[hosts.module_commands]
+joons-files = 'C:\tools\joons-files.exe'
+[[hosts]]
+name = "ubuntu"
+ssh_alias = "ubuntu"
+notes_inbox = "/notes/00_Inbox"
+[hosts.module_commands]
+joons-files = "/usr/local/bin/joons-files"
+"#,
+        )
+        .unwrap();
+        let runtime = GatewayRuntime::initialize(path).await.unwrap();
+        let server = GatewayServer::new(runtime, "test");
+        let tool = server.expose_tool(&crate::registry::ToolRoute {
+            module_name: "joons-files".into(),
+            target: "local".into(),
+            profile: String::new(),
+            revision: String::new(),
+            tool: make_tool(
+                "files.list",
+                "List",
+                json!({"required":["path"]}),
+                true,
+                false,
+            ),
+        });
+        let desc = tool.description.unwrap();
+        assert!(desc.contains("ubuntu: Linux /"), "{desc}");
+        assert!(desc.contains(r"win: Windows C:\"), "{desc}");
+        assert_eq!(tool.input_schema["required"], json!(["path"]));
+        assert_eq!(
+            tool.input_schema["properties"]["target_pc"]["default"],
+            "win"
+        );
+        let note = server.expose_tool(&crate::registry::ToolRoute {
+            module_name: "joons-obsidian".into(),
+            target: "local".into(),
+            profile: String::new(),
+            revision: String::new(),
+            tool: make_tool(
+                "notes.write",
+                "Write",
+                json!({"required":["vault","path"]}),
+                false,
+                false,
+            ),
+        });
+        assert_eq!(note.input_schema["required"], json!(["path"]));
+        assert!(
+            note.input_schema["properties"]["target_pc"]
+                .get("default")
+                .is_none()
+        );
     }
 
     #[test]
