@@ -2,6 +2,10 @@
 
 JOONS 3.0 MCP Gateway — a generic, open-source Rust control plane built on the official `rmcp =3.16.0` SDK.
 
+## Maintenance and repair
+
+Start with the [maintenance manual](MAINTENANCE.md) for architecture, security boundaries, recovery, module onboarding, tests, and rollback. For a broken instance, identify the exact config and database first; inspect `admin info` and `admin audit` locally, or `gateway.modules` and `gateway.audit` through an authorized MCP session. A healthy `/healthz` alone does not prove modules or authentication work. The example configuration refers to separately installed modules and is not a self-contained deployment.
+
 ## Capabilities
 
 - **Zero-code module registration:** Connect verified JOONS 3.0 modules and upstream stdio MCP servers via TOML configuration without modifying Gateway Rust code.
@@ -16,6 +20,11 @@ JOONS 3.0 MCP Gateway — a generic, open-source Rust control plane built on the
 See [docs/ADR-001-gateway-core.md](docs/ADR-001-gateway-core.md) and [docs/ADR-002-oauth-and-password.md](docs/ADR-002-oauth-and-password.md) for the official source evaluation of `agentgateway` and selection of the native `rmcp` architecture.
 
 ## Quick Start
+
+Before running `admin info` or `admin audit`, verify the exact config and
+database path: even these commands can create or initialize the SQLite database
+and insert the `local-admin` client. See [`run_admin`](src/admin.rs#L86) and
+[`StateStore::open`](src/store.rs#L90).
 
 ```bash
 # Run local recovery CLI
@@ -42,9 +51,8 @@ remove-callback`, `admin audit --client-id/--tool-name/--outcome`).
 
 Register execution hosts with `[[hosts]]` in the gateway TOML (see
 `config/gateway.example.toml`). `joons-files`, `joons-obsidian`, `joons-hands`, `joons-phone` and `joons-exec` tools
-then accept `target_pc` (for example `JOONS-BRAIN`, `JOONS-DSKT`,
-`JOONS-SOUL`, `JOONS-LAPTOP`, `JOONS-FRANKFURT`, or the local Seattle
-host). The host marked `default = true` is used when the caller omits
+then accept `target_pc` (for example the fictional configured host names
+`JOONS-EXAMPLE-A` or `JOONS-EXAMPLE-B`). The host marked `default = true` is used when the caller omits
 `target_pc`. The gateway executes the same module on the selected PC
 over SSH stdio MCP using the configured SSH alias and per-host module
 command, injects the host `default_vault` into Obsidian tools when the
