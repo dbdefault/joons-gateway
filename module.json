@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "product": "JOONS 3.0",
-  "module": "JOONS Gateway 261218",
-  "revision": "261218",
+  "module": "JOONS Gateway 261220",
+  "revision": "261220",
   "repository": "dbdefault/joons-gateway",
   "transport": "stdio",
   "executable": "joons-gateway",

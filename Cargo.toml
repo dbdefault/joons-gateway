@@ -1,6 +1,6 @@
 [package]
 name = "joons-gateway"
-version = "0.1.0+261218"
+version = "0.1.0+261220"
 edition = "2024"
 publish = false
 license = "MIT"

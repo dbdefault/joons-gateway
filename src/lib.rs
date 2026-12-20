@@ -10,6 +10,6 @@ pub mod server;
 pub mod store;
 
 pub const PRODUCT: &str = "JOONS 3.0";
-pub const MODULE: &str = "JOONS Gateway 261218";
-pub const REVISION: &str = "261218";
+pub const MODULE: &str = "JOONS Gateway 261220";
+pub const REVISION: &str = "261220";
 pub const BUILD_COMMIT: &str = env!("JOONS_BUILD_COMMIT");
