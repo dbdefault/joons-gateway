@@ -103,3 +103,25 @@ Run `joons-developer check --server target/release/joons-gateway --contract gate
 Set `direct_execution = true` under `[gateway]` and restart to execute authorized administrator calls immediately. OAuth identity, revocation, scope, host selection, policy and audit checks still apply. Every authorized administrator can execute writes and manage clients without a second prompt. Use a private, trusted client roster. Disable the option and restart to return to ticket mode. Startup invalidates pending tickets.
 
 Gateway object results include `executed_on` (the host handling the tool, distinct from the hosts measured by Check). Image content is preserved. Errors are signaled via MCP isError.
+
+### Reading notes and files
+
+`tools/list` supplies a fallback `outputSchema` for `notes.read` and `files.read`
+when the upstream module does not declare one. The wire format does not change.
+For example, a raw MCP result for an empty note has a **block array** and a
+structured payload. Clients that unwrap results return only the inner object.
+
+```json
+{"content":[{"type":"text","text":"{\"vault\":\"/notes\",\"path\":\"empty.md\",\"size_bytes\":0,\"truncated\":false,\"content\":\"\",\"executed_on\":\"example-host\"}"}],"structuredContent":{"vault":"/notes","path":"empty.md","size_bytes":0,"truncated":false,"content":"","executed_on":"example-host"},"isError":false}
+```
+
+For each request, first handle transport timeouts, JSON-RPC errors and MCP
+`isError`. Use `result.structuredContent` when present, otherwise validate the
+unwrapped payload. `notes.read` returns a string in `content`. `files.read`
+returns `stdout` with `exit_code: 0` when the external reader succeeds, or
+`content` with `path` and `size_bytes` for the built-in reader. Check types,
+not truthiness: `""` is a valid empty file. Missing text is a contract mismatch,
+not evidence of a missing file. Distinguish explicit not-found and permission
+errors. Verify `executed_on` against the intended host and check `truncated`
+before comparing a complete document. Never repeat a write based on a missing
+field. For concurrent calls, pair each response with its own request ID.

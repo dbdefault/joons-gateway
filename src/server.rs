@@ -1251,6 +1251,35 @@ fn files_root_hint(host: &HostConfig) -> Option<String> {
 }
 
 fn with_execution_schema(mut t: Tool) -> Tool {
+    if t.output_schema.is_none() && matches!(t.name.as_ref(), "notes.read" | "files.read") {
+        let mut schema = json!({
+            "type": "object",
+            "description": "Read payload: use result.structuredContent on MCP or the payload itself on unwrapped clients. An empty string is valid; missing fields are not a file-not-found signal.",
+            "properties": {
+                "content": {"type":"string","description":"File text, not the MCP content block array."},
+                "path": {"type":"string"},
+                "size_bytes": {"type":"integer","minimum":0},
+                "truncated": {"type":"boolean","description":"True when the returned text is incomplete."}
+            }
+        });
+        if t.name == "notes.read" {
+            schema["properties"]["vault"] = json!({"type":"string"});
+            schema["required"] = json!(["vault", "path", "size_bytes", "truncated", "content"]);
+        } else {
+            let props = &mut schema["properties"];
+            props["program"] = json!({"type":"string"});
+            props["stdout"] =
+                json!({"type":"string","description":"File text from the external reader."});
+            props["stderr"] = json!({"type":"string"});
+            props["exit_code"] = json!({"type":["integer","null"]});
+            schema["required"] = json!(["program", "truncated"]);
+            schema["anyOf"] = json!([
+                {"required":["stdout","stderr","exit_code"]},
+                {"required":["content","path","size_bytes"]}
+            ]);
+        }
+        t.output_schema = Some(Arc::new(schema.as_object().unwrap().clone()));
+    }
     if let Some(ref mut s) = t.output_schema {
         let schema = Arc::make_mut(s);
         if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
@@ -1369,6 +1398,45 @@ mod annotate_tests {
 
     fn text_json(block: &ContentBlock) -> Value {
         serde_json::from_str(&block.as_text().unwrap().text).unwrap()
+    }
+
+    #[test]
+    fn read_contract_describes_payload_not_mcp_blocks() {
+        for name in ["notes.read", "files.read"] {
+            let tool = with_execution_schema(make_tool(name, "Read", json!({}), true, false));
+            let wire = serde_json::to_value(tool).unwrap();
+            let schema = &wire["outputSchema"];
+            assert_eq!(schema["properties"]["content"]["type"], "string");
+            assert_eq!(schema["properties"]["executed_on"]["type"], "string");
+            assert_eq!(schema["properties"]["truncated"]["type"], "boolean");
+            if name == "files.read" {
+                assert_eq!(schema["properties"]["stdout"]["type"], "string");
+            } else {
+                assert_eq!(schema["properties"]["vault"]["type"], "string");
+            }
+        }
+        let mut res = CallToolResult::structured(json!({
+            "content":"", "path":"empty.md", "vault":"/notes", "size_bytes":0, "truncated":false
+        }));
+        annotate_result(&mut res, "JOONS-SEATTLE");
+        let wire = serde_json::to_value(res).unwrap();
+        assert!(wire["content"].is_array());
+        assert_eq!(wire["structuredContent"]["content"], "");
+        assert_eq!(wire["structuredContent"]["executed_on"], "JOONS-SEATTLE");
+    }
+
+    #[test]
+    fn upstream_read_schema_wins_and_other_tools_are_unchanged() {
+        let mut tool = make_tool("notes.read", "Read", json!({}), true, false);
+        tool.output_schema = Some(Arc::new(Map::from_iter([
+            ("type".into(), json!("object")),
+            ("properties".into(), json!({"custom":{"type":"string"}})),
+        ])));
+        let schema = with_execution_schema(tool).output_schema.unwrap();
+        assert!(schema["properties"].get("custom").is_some());
+        assert!(schema["properties"].get("content").is_none());
+        let other = make_tool("notes.list", "List", json!({}), true, false);
+        assert!(with_execution_schema(other).output_schema.is_none());
     }
 
     #[tokio::test]
