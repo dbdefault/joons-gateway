@@ -16,6 +16,8 @@ pub enum GatewayError {
     ApprovalRejected(String),
     #[error("module error ({module}): {message}")]
     Module { module: String, message: String },
+    #[error("downstream tool failure: {0}")]
+    ToolFailure(rmcp::model::ErrorData),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("io error: {0}")]

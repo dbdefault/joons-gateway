@@ -1,0 +1,43 @@
+--- a/j3_fixes.mjs
++++ b/j3_fixes.mjs
+@@ -68,5 +68,5 @@
+   "link.music": " Omitting action sends music.status to the phone. Use music. followed by nonempty segments without whitespace.",
+   "link.transfer": " Omitting action sends transfer.describe to the phone. Use transfer. followed by nonempty segments without whitespace.",
+-  "notes.search_omnisearch": " limit 1–50 (default 50). total_count covers the plugin response only. Use next_offset with the same query to read the remainder. For a vault-wide text search use notes.search_rg.",
++  "notes.search_omnisearch": " limit 1–50 (default 50). returned and returned_count count this page. total_count covers only the plugin response. Follow next_offset for more pages. truncated reports omitted rows, not a vault-wide count. provider_limit_reached means the 50-row window filled even if truncated is false. Use notes.search_rg for a vault-wide text search.",
+   "search.web": " query is the search text. target_region chooses the market. egress_require constrains egress. fallback=deny pins a route. min_results is an integer threshold of at least 1.",
+   "search.perq": " limit is the maximum number of returned results.",
+@@ -88,6 +88,6 @@
+   "fetch.firecrawl": " [Seattle only: NOT_CONFIGURED on other targets.]",
+   "feed.rsshub": " [Seattle only: NOT_CONFIGURED on other targets.]",
+-  "search.one_search": " [Seattle only: executable not installed on other targets.]",
+   "search.semantic_scholar": " [Seattle only: NOT_CONFIGURED on other targets.] The first result may be commentary. Verify title, authors, year and externalIds.DOI. Stop on 429.",
++  "search.one_search": " Verified on Seattle only. Availability depends on ONE_SEARCH_BIN or PATH.",
+   "search.openserp": " [Seattle only: NOT_CONFIGURED on other targets.]",
+   "search.apify": " [Seattle only: SEATTLE_ONLY on other targets.]",
+@@ -100,9 +100,7 @@
+   "download.aria2": " [Unconfigured on current targets: daemon not running -> returns NOT_CONFIGURED.]",
+   "watch.changedetection": " [Unconfigured on current targets: daemon not running -> returns NOT_CONFIGURED.]",
+-  "archive.archivebox": " [Unconfigured on current targets: binary/daemon not installed -> returns NOT_CONFIGURED.]",
+   "cn.wechat": " [Unconfigured on current targets: WECHAT_API_URL unset -> returns NOT_CONFIGURED.]",
+-  "download.gallery_dl": " [Not installed on current targets -> returns EXECUTABLE_NOT_FOUND.]",
+-  "screen.xcap": " [Not installed on current targets -> returns EXECUTABLE_NOT_FOUND.]",
+-  "screen.maim": " [Not installed on current targets -> returns EXECUTABLE_NOT_FOUND.]",
++  "screen.xcap": " Missing program: EXECUTABLE_NOT_FOUND. Check xcap with exec.which on the selected target.",
++  "screen.maim": " Missing program: EXECUTABLE_NOT_FOUND. Check maim with exec.which on the selected target.",
+ };
+
+@@ -261,5 +259,6 @@
+           "the web adapter reports a missing program as "+code+". An unavailable executor can return EXECUTOR_UNAVAILABLE before dispatch.") };
+       }
+-      if (TARGET_NOTES[t.name] && !String(next.description || "").includes(TARGET_NOTES[t.name].trim())) {
++      if (TARGET_NOTES[t.name] && !String(next.description || "").includes(TARGET_NOTES[t.name].trim())
++          && !(t.name.startsWith("search.apify") && next.description?.includes("SEATTLE_ONLY"))) {
+         next = { ...next, description: String(next.description || "") + TARGET_NOTES[t.name] };
+       }
+@@ -1037,4 +1036,5 @@
+           next.stdout = JSON.stringify(sliced);
+           next.returned_count = sliced.length;
++          if (Object.hasOwn(next, "returned")) next.returned = sliced.length;
+           next.truncated = truncated || offset + sliced.length < total;
+           if (omni) next.next_offset = offset + sliced.length < count ? offset + sliced.length : null;

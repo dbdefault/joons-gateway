@@ -1,0 +1,35 @@
+--- a/j3_fixes.mjs
++++ b/j3_fixes.mjs
+@@ -91,10 +91,10 @@
+   "search.semantic_scholar": " [Seattle only: NOT_CONFIGURED on other targets.] The first result may be commentary. Verify title, authors, year and externalIds.DOI. Stop on 429.",
+   "search.openserp": " [Seattle only: NOT_CONFIGURED on other targets.]",
+-  "search.apify": " [Seattle only: NOT_CONFIGURED on other targets.]",
+-  "search.apify_credits": " [Seattle only: NOT_CONFIGURED on other targets.]",
+-  "search.apify_result": " [Seattle only: NOT_CONFIGURED on other targets.]",
+-  "notes.search_cli": " [BRAIN only: requires local running Obsidian CLI.]",
+-  "notes.search_rest": " [BRAIN only: NOT_CONFIGURED on other targets.]",
+-  "hands.nexus": " [BRAIN only: Windows NexusWindows MCP.]",
+-  "hands.windows_mcp": " [BRAIN only: Windows desktop automation.]",
++  "search.apify": " [Seattle only: SEATTLE_ONLY on other targets.]",
++  "search.apify_credits": " [Seattle only: SEATTLE_ONLY on other targets.]",
++  "search.apify_result": " [Seattle only: SEATTLE_ONLY on other targets.]",
++  "notes.search_cli": " [BRAIN only: requires local running Obsidian CLI. Gateway default target_pc is JOONS-SEATTLE; pass target_pc=JOONS-BRAIN explicitly.]",
++  "notes.search_rest": " [BRAIN only: NOT_CONFIGURED on other targets. Gateway default target_pc is JOONS-SEATTLE; pass target_pc=JOONS-BRAIN explicitly.]",
++  "hands.nexus": " [BRAIN only: Windows NexusWindows MCP. Gateway default target_pc is JOONS-SEATTLE; pass target_pc=JOONS-BRAIN explicitly.]",
++  "hands.windows_mcp": " [BRAIN only: Windows desktop automation. Gateway default target_pc is JOONS-SEATTLE; pass target_pc=JOONS-BRAIN explicitly.]",
+   "download.aria2": " [Unconfigured on current targets: daemon not running -> returns NOT_CONFIGURED.]",
+@@ -686,6 +686,6 @@
+   let message = causeLine(cleanMsg);
+   // Item ⑪: consistent phone missing-binary guidance
+-  if (name.startsWith("phone.") && code === "EXECUTABLE_NOT_FOUND" && !message.includes("programs on the same PC")) {
+-    message += " Check hands.programs / phone.programs on the same PC.";
++  if (name.startsWith("phone.") && code === "EXECUTABLE_NOT_FOUND" && !message.includes("exec.which")) {
++    message += " Check the executable with exec.which on the same PC.";
+   }
+   const allowed = extractAllowedValues(cleanMsg);
+@@ -1089,3 +1089,3 @@
+   } catch {}
+   return result;
+-}
+\ No newline at end of file
++}

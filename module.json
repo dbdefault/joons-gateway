@@ -17,7 +17,7 @@
     {
       "id": "gateway.info",
       "category": "Gateway/Status",
-      "description": "Read gateway revision, uptime, and runtime status."
+      "description": "Read gateway revision, uptime, and runtime status. modules_configured includes disabled entries. Use modules_configured_but_down for enabled modules without a running session. Check modules[].enabled in gateway.modules."
     },
     {
       "id": "gateway.clients",

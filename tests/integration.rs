@@ -132,7 +132,19 @@ impl ServerHandler for PureExternalHttpMcp {
                 .idempotent(true)
                 .open_world(false),
         );
-        Ok(ListToolsResult::with_all_items(vec![tool]))
+        // This synthetic legacy tool ignores unknown fields. A guard must
+        // never be forwarded to it, even if it would report success.
+        let legacy = Tool::new(
+            "notes.write",
+            "Legacy note fixture",
+            Arc::new(
+                json!({"type":"object","properties":{"mode":{"type":"string"}}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        );
+        Ok(ListToolsResult::with_all_items(vec![tool, legacy]))
     }
 
     async fn call_tool(
@@ -140,6 +152,10 @@ impl ServerHandler for PureExternalHttpMcp {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if request.name.as_ref() == "notes.write" {
+            self.call_counter.fetch_add(1, Ordering::SeqCst);
+            return Ok(CallToolResult::structured(json!({"ok":true})).into());
+        }
         if request.name.as_ref() != "pure_http.hello" {
             return Err(ErrorData::invalid_params("unknown tool", None));
         }
@@ -378,6 +394,11 @@ enabled = true
         .invoke_tool_for_test("echo.mutate", args.clone())
         .await
         .unwrap();
+    let pending_meta = &pending_res.meta.as_ref().unwrap().0["joons/trace"];
+    assert_eq!(pending_meta["outcome"], "approval_pending");
+    assert_eq!(pending_meta["phase"], "approval");
+    assert!(pending_meta["executed_on"].is_null());
+    assert!(pending_meta["dispatch_ms"].is_null());
     let pending_json = pending_res.structured_content.unwrap();
     assert_eq!(pending_json["status"], "approval_pending");
     let ticket_id = pending_json["ticket_id"].as_str().unwrap().to_string();
@@ -485,6 +506,24 @@ enabled = true
     let ticket_rec = rt.store.get_approval(&ticket_id).unwrap().unwrap();
     assert_eq!(ticket_rec.status, "consumed");
     let (audit_rows, _) = rt.store.list_audit(100).unwrap();
+    let attempts: Vec<_> = audit_rows
+        .iter()
+        .filter(|r| {
+            r.ticket_id.as_deref() == Some(ticket_id.as_str()) && r.tool_name == "echo.mutate"
+        })
+        .collect();
+    let mut ids = std::collections::HashSet::new();
+    for attempt in attempts {
+        let trace = attempt.trace.as_ref().unwrap();
+        assert!(ids.insert(&trace.request_id));
+        assert_eq!(trace.outcome, attempt.outcome);
+        assert_eq!(trace.dispatch_ms.is_some(), trace.outcome == "ok");
+        assert_eq!(trace.executed_on.is_some(), trace.outcome == "ok");
+        if trace.outcome == "approval_pending" {
+            assert_eq!(trace.request_id, pending_meta["request_id"]);
+        }
+    }
+    assert_eq!(ids.len(), 12);
     let ticket_ok = audit_rows
         .iter()
         .filter(|r| {
@@ -608,6 +647,139 @@ enabled = true
 }
 
 #[tokio::test]
+async fn closed_module_is_not_reported_live_or_reused_on_sync() {
+    use joons_gateway::registry::ModuleRegistry;
+    let registry = ModuleRegistry::new();
+    let configs = ["first", "second"].map(|name| {
+        toml::from_str(&format!(
+            "name = \"{name}\"\nexecutable = \"{}\"\nargs = [\"--tag\", \"{name}\"]",
+            toml_escape(&echo_example_bin())
+        ))
+        .unwrap()
+    });
+    registry.sync_modules(&configs, &[]).await;
+    let original = registry.snapshot();
+    let stopped = &original.modules["second"];
+    stopped.client.cancellation_token().cancel();
+    let after = registry.snapshot();
+    assert!(after.statuses[0].running);
+    assert!(!after.statuses[1].running);
+    assert!(after.statuses[1].last_error.is_some());
+    registry
+        .call_downstream("echo.ping", None, None)
+        .await
+        .unwrap();
+    registry.sync_modules(&configs, &[]).await;
+    let restored = registry.snapshot();
+    assert!(restored.statuses.iter().all(|m| m.running));
+    assert!(Arc::ptr_eq(
+        &original.modules["first"],
+        &restored.modules["first"]
+    ));
+    assert!(!Arc::ptr_eq(stopped, &restored.modules["second"]));
+    assert!(!restored.modules["second"].client.is_closed());
+}
+
+#[tokio::test]
+async fn client_activity_failure_is_distinct_from_no_activity() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("gateway.toml");
+    std::fs::write(&path, "[gateway]\nstate_db='test.db'\n").unwrap();
+    let rt = GatewayRuntime::initialize(path).await.unwrap();
+    let server = GatewayServer::new(rt, "local-admin");
+    let result = server
+        .invoke_tool_for_test("gateway.clients", Map::new())
+        .await
+        .unwrap();
+    let value = result.structured_content.unwrap();
+    assert!(value["activity"].is_array());
+    assert!(
+        value["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["audit_calls"] == 0)
+    );
+    // Invalidate only the activity query in this disposable database.
+    let db = rusqlite::Connection::open(tmp.path().join("test.db")).unwrap();
+    db.execute_batch("ALTER TABLE audit_log RENAME TO unavailable_log")
+        .unwrap();
+    let result = server
+        .invoke_tool_for_test("gateway.clients", Map::new())
+        .await;
+    let error = result.expect_err("an unreadable history is not an empty history");
+    assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    assert!(!error.message.contains("audit_log"));
+}
+
+#[tokio::test]
+async fn connection_opened_during_broadcast_gets_the_next_change() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("gateway.toml");
+    std::fs::write(&path, "[gateway]\nstate_db='test.db'\n").unwrap();
+    let rt = GatewayRuntime::initialize(path).await.unwrap();
+    let server = GatewayServer::new(rt.clone(), "local-admin");
+    let (a, b) = tokio::io::duplex(65536);
+    let (first, client) = tokio::join!(server.clone().serve(a), ().serve(b));
+    let _first = first.unwrap();
+    let client = client.unwrap();
+    client.peer().list_all_tools().await.unwrap();
+
+    // Poll through the snapshot, then pause while the first send awaits its transport.
+    let broadcast = rt.broadcast_tool_list_changed();
+    tokio::pin!(broadcast);
+    tokio::select! {
+        biased;
+        _ = &mut broadcast => panic!("expected a pending notification"),
+        _ = std::future::ready(()) => {}
+    }
+    let tracker = NotifyTracker::default();
+    let count = tracker.list_changed_count.clone();
+    let (a, b) = tokio::io::duplex(65536);
+    let (second, other) = tokio::join!(server.serve(a), tracker.serve(b));
+    let _second = second.unwrap();
+    let other = other.unwrap();
+    other.peer().list_all_tools().await.unwrap();
+    assert_eq!(rt.peers.lock().unwrap().len(), 2);
+    broadcast.await;
+    assert_eq!(rt.peers.lock().unwrap().len(), 2);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    rt.broadcast_tool_list_changed().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while count.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn closed_session_is_pruned_after_call_first_registration() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("gateway.toml");
+    std::fs::write(&path, "[gateway]\nstate_db='test.db'\n").unwrap();
+    let rt = GatewayRuntime::initialize(path).await.unwrap();
+    let server = GatewayServer::new(rt.clone(), "local-admin");
+    let (a, b) = tokio::io::duplex(65536);
+    let (service, client) = tokio::join!(server.serve(a), ().serve(b));
+    let mut service = service.unwrap();
+    let client = client.unwrap();
+    client
+        .peer()
+        .call_tool(CallToolRequestParams::new("gateway.info"))
+        .await
+        .unwrap();
+    assert_eq!(rt.peers.lock().unwrap().len(), 1);
+    client.peer().list_all_tools().await.unwrap();
+    assert_eq!(rt.peers.lock().unwrap().len(), 1);
+    service.close().await.unwrap();
+    rt.broadcast_tool_list_changed().await;
+    assert!(rt.peers.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn test_zero_code_echo_mcp_hot_swap_inflight_isolation_and_list_changed() {
     let echo_bin = echo_example_bin();
     assert!(
@@ -672,6 +844,19 @@ enabled = true
         .unwrap();
     assert_eq!(res_v1.structured_content.unwrap()["tag"], "v1");
 
+    let second = NotifyTracker::default();
+    let second_count = Arc::clone(&second.list_changed_count);
+    let other = second
+        .serve(StreamableHttpClientTransport::with_client(
+            reqwest::Client::new(),
+            StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp")),
+        ))
+        .await
+        .unwrap();
+    other.peer().list_all_tools().await.unwrap();
+    client.peer().list_all_tools().await.unwrap();
+    assert_eq!(rt.peers.lock().unwrap().len(), 2);
+
     // In-flight call (delay_ms=400) while hot-swapping module to v2
     let peer_inflight = client.peer().clone();
     let inflight_handle = tokio::spawn(async move {
@@ -728,10 +913,9 @@ enabled = true
     assert_eq!(res_v2.structured_content.unwrap()["tag"], "v2");
 
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        count_ref.load(Ordering::SeqCst) >= 1,
-        "expected tools/list_changed notification on hot swap"
-    );
+    assert_eq!(count_ref.load(Ordering::SeqCst), 1);
+    assert_eq!(second_count.load(Ordering::SeqCst), 1);
+    assert_eq!(rt.peers.lock().unwrap().len(), 2);
 
     // Invalid TOML must be rejected without disturbing running modules
     std::fs::write(&cfg_path, "not valid toml = [[[").unwrap();
@@ -854,6 +1038,15 @@ enabled = true
         .await
         .unwrap();
     let content = res.structured_content.unwrap();
+    let trace = &res.meta.as_ref().unwrap().0["joons/trace"];
+    assert_eq!(trace["executed_on"], "remote-http");
+    assert!(trace["host_os"].is_null());
+    let rows = gw_rt.store.list_audit(2).unwrap().0;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        trace["request_id"],
+        rows[0].trace.as_ref().unwrap().request_id
+    );
     assert_eq!(content["tag"], "remote-http-v1");
     assert_eq!(content["message"], "via-http");
 
@@ -922,6 +1115,69 @@ enabled = true
     assert_eq!(content["seq"], 1);
     assert_eq!(counter.load(Ordering::SeqCst), 1);
 
+    // The HTTP service can be on a different OS. The implicit "local"
+    // route label does not confirm that it executed on this gateway.
+    let other = tmp_gw.path().join("implicit.toml");
+    std::fs::write(
+        &other,
+        format!(
+            r#"
+[gateway]
+state_db = "other.db"
+[[hosts]]
+name = "GATEWAY-PC"
+default = true
+local = true
+[[modules]]
+name = "external"
+transport = "streamable-http"
+url = "http://{addr}/mcp"
+profile = "read-only"
+revision = "100000"
+enabled = true
+"#
+        ),
+    )
+    .unwrap();
+    let rt = GatewayRuntime::initialize(other).await.unwrap();
+    let srv = GatewayServer::new(Arc::clone(&rt), "local-admin");
+    let result = srv
+        .invoke_tool_for_test(
+            "pure_http.hello",
+            json!({"name":"joons"}).as_object().unwrap().clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.structured_content.unwrap()["executed_on"], "unknown");
+    let trace = &result.meta.as_ref().unwrap().0["joons/trace"];
+    assert_eq!(trace["outcome"], "ok");
+    assert!(trace["host_os"].is_null());
+    assert!(trace["executed_on"].is_null());
+    assert!(trace["resolved_host"].is_null());
+    assert_eq!(
+        trace,
+        &serde_json::to_value(&rt.store.list_audit(2).unwrap().0[0].trace).unwrap()
+    );
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+    let guarded = json!({"mode":"append","content":"x","path":"fixture.md",
+        "vault":"Docs","expected_version":format!("sha256:{}", "1".repeat(64))});
+    let result = srv
+        .invoke_tool_for_test("notes.write", guarded.as_object().unwrap().clone())
+        .await;
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        2,
+        "legacy target must never receive a versioned append"
+    );
+    let failure = result.unwrap_err();
+    assert!(
+        failure
+            .message
+            .contains("target does not support notes.write expected_version")
+    );
+    let trace = &failure.data.unwrap()["joons_trace"];
+    assert_eq!(trace["phase"], "dispatch");
+    assert!(trace["executed_on"].is_null());
     pure_task.abort();
 }
 
@@ -1313,15 +1569,18 @@ jwks_uri = "http://{jwks_addr}/jwks.json"
         .as_object()
         .unwrap()
         .clone();
-    let pending_a = client_a
+    let pending_response = client_a
         .peer()
         .call_tool(
             CallToolRequestParams::new("gateway.allow_callback").with_arguments(cb_args.clone()),
         )
         .await
-        .unwrap()
-        .structured_content
         .unwrap();
+    let wire = &pending_response.meta.as_ref().unwrap().0["joons/trace"];
+    assert_eq!(wire["outcome"], "approval_pending");
+    assert!(wire["executed_on"].is_null());
+    assert!(wire["host_os"].is_null());
+    let pending_a = pending_response.structured_content.unwrap();
     assert_eq!(pending_a["status"], "approval_pending");
     let ticket_a = pending_a["ticket_id"].as_str().unwrap().to_string();
 
@@ -1464,10 +1723,7 @@ enabled = true
     let image = img.content[1].as_image().expect("image block preserved");
     assert_eq!(image.data, "aGVsbG8=");
     assert_eq!(image.mime_type, "image/png");
-    assert_eq!(
-        img.structured_content.unwrap()["executed_on"],
-        "JOONS-SEATTLE"
-    );
+    assert_eq!(img.structured_content.unwrap()["executed_on"], "local");
 
     let fail = srv
         .invoke_tool_for_test("echo.fail", Map::new())
@@ -1481,7 +1737,7 @@ enabled = true
     let text = fail.content[0].as_text().unwrap().text.clone();
     let payload: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(payload["error_code"], "NOT_CONFIGURED");
-    assert_eq!(payload["executed_on"], "JOONS-SEATTLE");
+    assert_eq!(payload["executed_on"], "local");
 }
 
 #[tokio::test]
@@ -1593,4 +1849,402 @@ enabled = true
             .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn local_execution_reports_only_an_unambiguous_local_host() {
+    for (names, expected) in [
+        (vec!["JOONS-SEATTLE"], "JOONS-SEATTLE"),
+        (vec!["JOONS-FRANKFURT"], "JOONS-FRANKFURT"),
+        (vec![], "local"),
+        (vec!["one", "two"], "local"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("gateway.toml");
+        let mut cfg = "[gateway]\nstate_db='test.db'\n[[hosts]]\nname='remote'\nssh_alias='remote'\ndefault=true\n".to_owned();
+        for name in names {
+            cfg.push_str(&format!("[[hosts]]\nname='{name}'\nlocal=true\n"));
+        }
+        std::fs::write(&path, cfg).unwrap();
+        let server = GatewayServer::new(
+            GatewayRuntime::initialize(path).await.unwrap(),
+            "local-admin",
+        );
+        let result = server
+            .invoke_tool_for_test("gateway.info", Map::new())
+            .await
+            .unwrap();
+        assert_eq!(result.structured_content.unwrap()["executed_on"], expected);
+    }
+}
+
+#[tokio::test]
+async fn audit_filters_are_explicit_and_summary_stays_global() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("gateway.toml");
+    std::fs::write(&path, "[gateway]\nstate_db='test.db'\n").unwrap();
+    let server = GatewayServer::new(
+        GatewayRuntime::initialize(path).await.unwrap(),
+        "local-admin",
+    );
+    server
+        .invoke_tool_for_test("gateway.info", Map::new())
+        .await
+        .unwrap();
+    for args in [
+        json!({"tool_name":false}),
+        json!({"client_id":null}),
+        json!({"outcome":"bogus"}),
+        json!({"limit":0}),
+        json!({"limit":201}),
+        json!({"limit":"1"}),
+        json!({"tool":"misspelling"}),
+    ] {
+        let result = server
+            .invoke_tool_for_test("gateway.audit", args.as_object().unwrap().clone())
+            .await;
+        assert_eq!(
+            result.unwrap_err().code,
+            ErrorData::invalid_params("", None).code
+        );
+    }
+    let result = server
+        .invoke_tool_for_test(
+            "gateway.audit",
+            json!({"tool_name":"absent","limit":1})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .await
+        .unwrap();
+    let report = result.structured_content.unwrap();
+    assert_eq!(report["summary_scope"], "global");
+    assert_eq!(report["filtered"], true);
+    assert_eq!(report["returned_count"], 0);
+    assert_eq!(report["records"], json!([]));
+    assert!(report["summary"]["total"].as_u64().unwrap() >= 1);
+}
+
+#[tokio::test]
+async fn disabled_modules_are_configured_but_excluded_from_down_list() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("gateway.toml");
+    std::fs::write(&path, "[gateway]\nstate_db='test.db'\n").unwrap();
+    let runtime = GatewayRuntime::initialize(path).await.unwrap();
+    let echo = toml_escape(&echo_example_bin());
+    let configs = ["ready", "disabled", "stopped"].map(|name| {
+        let enabled = name != "disabled";
+        let config = format!(
+            "name = '{name}'\nexecutable = \"{echo}\"\nargs = ['--tag', '{name}']\nenabled = {enabled}"
+        );
+        toml::from_str(&config).unwrap()
+    });
+    runtime.registry.sync_modules(&configs, &[]).await;
+    let snapshot = runtime.registry.snapshot();
+    snapshot.modules["stopped"]
+        .client
+        .cancellation_token()
+        .cancel();
+    let server = GatewayServer::new(runtime, "local-admin");
+    let info = server
+        .invoke_tool_for_test("gateway.info", Map::new())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(info["modules_configured"], 3);
+    assert_eq!(info["modules_running"], 1);
+    assert_eq!(info["modules_configured_but_down"], json!(["stopped"]));
+    let modules = server
+        .invoke_tool_for_test("gateway.modules", Map::new())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    let rows = modules["modules"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (name, enabled, running) in [
+        ("ready", true, true),
+        ("disabled", false, false),
+        ("stopped", true, false),
+    ] {
+        let row = rows.iter().find(|row| row["name"] == name).unwrap();
+        assert_eq!(row["enabled"], enabled);
+        assert_eq!(row["running"], running);
+    }
+}
+
+// A menu invocation and its inner tool are one request. Early validation
+// failures must remain correlatable without persisting arbitrary arguments.
+#[tokio::test]
+async fn invocation_trace_matches_audit_once_for_menu_and_early_errors() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("gateway.toml");
+    std::fs::write(&path, "[gateway]\nstate_db='test.db'\nexpose_menu_compat=true\n[[hosts]]\nname='HOME'\nlocal=true\ndefault=true\n").unwrap();
+    let rt = GatewayRuntime::initialize(path).await.unwrap();
+    let server = GatewayServer::new(rt.clone(), "local-admin");
+    let private = "private-input-should-never-reach-an-audit";
+    let mut seen = std::collections::HashSet::new();
+    for (name, args, outcome) in [
+        (
+            "menu.call",
+            json!({"name":"gateway.modules","arguments":{}}),
+            "ok",
+        ),
+        ("gateway.modules", json!({"target_pc":private}), "error"),
+        ("gateway.audit", json!({"limit":private}), "error"),
+        ("menu.call", json!({"name":private}), "error"),
+        ("menu.call", json!({"name":"menu.call"}), "error"),
+    ] {
+        let reply = server
+            .invoke_tool_for_test(name, args.as_object().unwrap().clone())
+            .await;
+        let trace = match reply {
+            Ok(value) => {
+                assert_eq!(outcome, "ok");
+                let reply = serde_json::to_value(value).unwrap();
+                assert_eq!(reply["structuredContent"]["executed_on"], "HOME");
+                reply["_meta"]["joons/trace"].clone()
+            }
+            Err(e) => {
+                assert_eq!(outcome, "error");
+                e.data.unwrap_or_default()["joons_trace"].clone()
+            }
+        };
+        assert_eq!(trace["outcome"], outcome);
+        let id = trace["request_id"].as_str().unwrap();
+        assert!(seen.insert(uuid::Uuid::parse_str(id).unwrap()));
+        let (rows, _) = rt.store.list_audit(100).unwrap();
+        assert_eq!(rows.len(), seen.len());
+        let row = serde_json::to_value(&rows[0]).unwrap();
+        assert!(!row.to_string().contains(private));
+        assert_eq!(row["trace"], trace);
+        assert_eq!(row["latency_ms"], trace["elapsed_ms"]);
+        if outcome == "ok" {
+            assert_eq!(trace["executed_on"], "HOME");
+            assert_eq!(row["tool_name"], "gateway.modules");
+            assert_eq!(trace["host_os"], std::env::consts::OS);
+        } else {
+            assert!(trace["executed_on"].is_null());
+        }
+    }
+}
+
+#[tokio::test]
+async fn invocation_trace_filter_is_exact_and_legacy_messages_cannot_supply_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("gateway.toml");
+    std::fs::write(&path, "[gateway]\nstate_db='test.db'\n").unwrap();
+    let rt = GatewayRuntime::initialize(path).await.unwrap();
+    let srv = GatewayServer::new(rt.clone(), "local-admin");
+    let call = srv
+        .invoke_tool_for_test("gateway.modules", Map::new())
+        .await
+        .unwrap();
+    let request = serde_json::to_value(&call).unwrap()["_meta"]["joons/trace"].clone();
+    let id = request["request_id"].as_str().unwrap();
+    let marker = format!("joons-call-v1 {request}\nclient");
+    rt.store
+        .record_audit(
+            "local-admin",
+            "legacy",
+            "local",
+            "gateway",
+            "error",
+            None,
+            1,
+            &marker,
+        )
+        .unwrap();
+    let (rows, _) = rt.store.list_audit(1).unwrap();
+    assert!(
+        serde_json::to_value(&rows[0])
+            .unwrap()
+            .get("trace")
+            .is_none()
+    );
+    for bad in [
+        Value::Null,
+        json!(""),
+        json!(" "),
+        json!("%"),
+        json!(1),
+        json!("00000000-0000-0000-0000-000000000000"),
+    ] {
+        let args = json!({"request_id":bad});
+        let e = srv
+            .invoke_tool_for_test("gateway.audit", args.as_object().unwrap().clone())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    }
+    for (args, total) in [
+        (json!({"request_id":id,"limit":1}), 1),
+        (json!({"request_id":id,"outcome":"denied"}), 0),
+        (json!({"request_id":id,"client_id":"different"}), 0),
+        (json!({"request_id":id,"tool_name":"gateway.modules"}), 1),
+        (json!({"request_id":uuid::Uuid::new_v4().to_string()}), 0),
+    ] {
+        let reply = srv
+            .invoke_tool_for_test("gateway.audit", args.as_object().unwrap().clone())
+            .await
+            .unwrap();
+        let report = reply.structured_content.unwrap();
+        assert_eq!(report["filtered"], true);
+        assert_eq!(report["returned_count"], total);
+        if total == 1 {
+            assert_eq!(report["records"][0]["trace"], request);
+        }
+        assert_eq!(report["summary_scope"], "global");
+    }
+}
+
+#[tokio::test]
+async fn invocation_trace_loss_does_not_turn_a_completed_tool_into_a_retry() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("gateway.toml");
+    std::fs::write(&path, "[gateway]\nstate_db='test.db'\n").unwrap();
+    let rt = GatewayRuntime::initialize(path).await.unwrap();
+    let srv = GatewayServer::new(rt.clone(), "local-admin");
+    let db = rusqlite::Connection::open(tmp.path().join("test.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER block_call BEFORE INSERT ON audit_invocations BEGIN SELECT RAISE(ABORT, 'simulated'); END;").unwrap();
+    let reply = srv
+        .invoke_tool_for_test("gateway.modules", Map::new())
+        .await
+        .unwrap();
+    let value = serde_json::to_value(reply).unwrap();
+    assert_eq!(value["_meta"]["joons/trace"]["audit_recorded"], false);
+    assert_eq!(value["_meta"]["joons/trace"]["outcome"], "ok");
+    assert!(value["structuredContent"]["modules"].is_array());
+    assert!(!value.to_string().contains("simulated"));
+    assert!(rt.store.list_audit(1).unwrap().0.is_empty());
+}
+
+#[tokio::test]
+async fn invocation_history_excludes_local_callback_parameters_and_cascades() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("gateway.toml");
+    std::fs::write(&path, "[gateway]\nstate_db='test.db'\n").unwrap();
+    let rt = GatewayRuntime::initialize(path.clone()).await.unwrap();
+    let url = "https://example.invalid/callback?state=test-only-parameter".to_owned();
+    run_admin(&path, AdminCommand::AllowCallback { uri: url.clone() }).unwrap();
+    run_admin(&path, AdminCommand::RemoveCallback { uri: url }).unwrap();
+    let (callbacks, _) = rt.store.list_audit(2).unwrap();
+    assert_eq!(callbacks.len(), 2);
+    assert!(
+        !serde_json::to_string(&callbacks)
+            .unwrap()
+            .contains("test-only-parameter")
+    );
+    assert!(rt.store.list_callbacks().unwrap().is_empty());
+    let server = GatewayServer::new(rt.clone(), "local-admin");
+    server
+        .invoke_tool_for_test("gateway.modules", Map::new())
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(tmp.path().join("test.db")).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    assert_eq!(
+        db.execute(
+            "DELETE FROM audit_log WHERE tool_name='gateway.modules'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM audit_invocations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(rt.store.list_audit(10).unwrap().0.len(), 2);
+}
+
+#[test]
+fn failed_invocations_log_the_request_id_without_rpc_payloads() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    for verbose in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("gateway.toml");
+        let log = dir.path().join("stderr");
+        std::fs::write(&config, "[gateway]\nstate_db = 'audit.db'\n").unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_joons-gateway"));
+        cmd.current_dir(dir.path())
+            .arg("--config")
+            .arg(config)
+            .arg("serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .env_remove("RUST_LOG");
+        if verbose {
+            cmd.env("RUST_LOG", "trace");
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let marker = "private-fixture-900124";
+        let mut request_id = String::new();
+        for message in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-06-18","capabilities":{},
+                "clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                "name":marker,"arguments":{"path":marker}}}),
+        ] {
+            writeln!(input, "{message}").unwrap();
+            if let Some(id) = message.get("id") {
+                let reply = lines
+                    .by_ref()
+                    .map(|s| serde_json::from_str::<Value>(&s.unwrap()).unwrap())
+                    .find(|r| r.get("id") == Some(id))
+                    .unwrap();
+                if id == 2 {
+                    request_id = reply["error"]["data"]["joons_trace"]["request_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                }
+            }
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        let diagnostics = std::fs::read_to_string(log).unwrap();
+        assert!(!diagnostics.contains(marker));
+        assert!(!request_id.is_empty() && diagnostics.contains(&request_id));
+    }
+}
+
+#[tokio::test]
+async fn valid_registration_survives_rejected_replacement_without_persistence() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("gateway.toml");
+    let original = "[gateway]\nstate_db='test.db'\ndirect_execution=true\n";
+    std::fs::write(&path, original).unwrap();
+    let runtime = GatewayRuntime::initialize(path.clone()).await.unwrap();
+    let server = GatewayServer::new(runtime.clone(), "local-admin");
+    let args = json!({"name":"probe","executable":echo_example_bin()});
+    let result = server
+        .invoke_tool_for_test("gateway.register", args.as_object().unwrap().clone())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(result["module"]["transport"], "stdio");
+    assert_eq!(result["module"]["running"], true);
+    let before = runtime.registry.snapshot();
+    let bad = json!({"name":"probe","transport":"bogus"});
+    let error = server
+        .invoke_tool_for_test("gateway.register", bad.as_object().unwrap().clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorData::invalid_params("", None).code);
+    assert!(std::sync::Arc::ptr_eq(
+        &before,
+        &runtime.registry.snapshot()
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 }

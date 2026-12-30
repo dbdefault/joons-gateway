@@ -1,0 +1,27 @@
+--- a/web.mjs
++++ b/web.mjs
+@@ -44,0 +45 @@
++import {formatFailure,searchFeedback} from './feedback.mjs';
+@@ -319 +320 @@
+-      if(['notes.read','notes.write','notes.list','notes.search_rg','notes.standardize','wiki.write'].includes(name)
++      if(['notes.read','notes.write','notes.list','notes.search_rg','notes.standardize'].includes(name)
+@@ -323,2 +324,2 @@
+-      if(['notes.write','files.write'].includes(name) && typeof args.content==='string' && Buffer.byteLength(args.content)>1048576){
+-        return response25({ok:false,error_code:'CONTENT_TOO_LARGE',max_content_bytes:1048576,error:'Split UTF-8 text before sending. No write attempted.'},true);
++      if(['notes.write','files.write','wiki.write'].includes(name) && typeof args.content==='string' && Buffer.byteLength(args.content)>1048576){
++        return formatFailure(response25({ok:false,error_code:'CONTENT_TOO_LARGE',max_content_bytes:1048576,error:'Split UTF-8 text before sending. No write attempted.'},true));
+@@ -331,0 +333,5 @@
++      if(result.isError && result.structuredContent?.error_code==='VAULT_NOT_FOUND' && name.startsWith('notes.')){
++        const target=args.target_pc??'JOONS-BRAIN';
++        const names=Object.hasOwn(vaultNames25,target)?vaultNames25[target]:[];
++        result=response25({...result.structuredContent,target_pc:target,registered_names:names,hint:'Check notes.guide with topic=vaults for this target. Specify vault and target_pc explicitly.'},true);
++      }
+@@ -338 +344 @@
+-      return result;
++      return chatGPT ? formatFailure(searchFeedback(name,args,result)) : result;
+@@ -359 +365 @@
+-  const code=message.match(/(?:^|:\s+)(VAULT_NOT_FOUND|FILE_NOT_FOUND|PARENT_DIRECTORY_NOT_FOUND|FILE_ALREADY_EXISTS|PERMISSION_DENIED|INVALID_PATH|VERSION_MISMATCH)(?=:|$)/)?.[1] ??
++  const code=message.match(/(?:^|:\s+)(WIKI_ROOT_REQUIRED|VAULT_NOT_FOUND|FILE_NOT_FOUND|PARENT_DIRECTORY_NOT_FOUND|FILE_ALREADY_EXISTS|PERMISSION_DENIED|INVALID_PATH|VERSION_MISMATCH)(?=:|$)/)?.[1] ??
+@@ -368,0 +375,2 @@
++    if(t.name==='wiki.write')hint=' Use an absolute dedicated wiki vault. Source repository aliases are rejected. Check absolute_path in the receipt. Maximum 1 MiB UTF-8.';
++    if(t.name==='notes.search_rg')hint=' Optional folder is vault-relative. When truncated, pass next_offset back as offset with the same query and folder. Restart after edits.';

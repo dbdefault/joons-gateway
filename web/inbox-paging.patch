@@ -1,0 +1,109 @@
+--- a/j3_fixes.mjs
++++ b/j3_fixes.mjs
+@@ -64,9 +64,9 @@
+
+ const TARGET_NOTES = {
+-  "link.bt": " Omitting action sends bt.status to the phone.",
+-  "link.ui": " Omitting action sends ui.status to the phone.",
+-  "link.music": " Omitting action sends music.status to the phone.",
+-  "link.transfer": " Omitting action sends transfer.describe to the phone.",
+-  "notes.search_omnisearch": " limit 1–50. total_count covers the plugin response only. Use next_offset with the same query to read the remainder. For a vault-wide text search use notes.search_rg.",
++  "link.bt": " Omitting action sends bt.status to the phone. Use bt. followed by nonempty segments without whitespace.",
++  "link.ui": " Omitting action sends ui.status to the phone. Use ui. followed by nonempty segments without whitespace.",
++  "link.music": " Omitting action sends music.status to the phone. Use music. followed by nonempty segments without whitespace.",
++  "link.transfer": " Omitting action sends transfer.describe to the phone. Use transfer. followed by nonempty segments without whitespace.",
++  "notes.search_omnisearch": " limit 1–50 (default 50). total_count covers the plugin response only. Use next_offset with the same query to read the remainder. For a vault-wide text search use notes.search_rg.",
+   "search.web": " query is the search text. target_region chooses the market. egress_require constrains egress. fallback=deny pins a route. min_results is an integer threshold of at least 1.",
+   "search.perq": " limit is the maximum number of returned results.",
+@@ -134,7 +134,7 @@
+ ]);
+ const SCRAPLING_MODES = ["get", "stealthy-fetch", "dynamic-fetch"];
+-const VALID_JINA_ACCEPT = new Set(["text/plain", "text/markdown", "application/json", "text/html", "markdown", "text", "json", "html"]);
++const VALID_JINA_ACCEPT = new Set(["text/plain", "application/json"]);
+ const VALID_TIME_RANGES = new Set(["day", "week", "month", "year"]);
+-const VALID_SEARXNG_CATEGORIES = new Set(["general", "images", "videos", "news", "map", "music", "it", "science", "files", "social media", "web", "books", "repos", "packages", "q&a", "other"]);
++const VALID_SEARXNG_CATEGORIES = new Set(["general", "news", "images", "videos", "music", "files", "it", "science", "social media", "map"]);
+ const UNCONFIGURED_DAEMON_TOOLS = new Set(["download.aria2", "watch.changedetection", "archive.archivebox", "cn.wechat"]);
+
+@@ -253,4 +253,12 @@
+         next = { ...next, description: next.description.replace("A missing path is FILE_NOT_FOUND.", "A missing directory is PATH_NOT_FOUND.") };
+       }
++      if (t.name === "notes.search_omnisearch" && typeof next.description === "string") {
++        next = { ...next, description: next.description.replace("Optional limit is 1-500 and defaults to 100. ", "") };
++      }
++      if (["archive.archivebox","download.gallery_dl","search.one_search"].includes(t.name) && typeof next.description === "string") {
++        const code=t.name==="archive.archivebox" ? "NOT_CONFIGURED" : "EXECUTABLE_NOT_FOUND";
++        next = { ...next, description: next.description.replace("a missing program returns PROGRAM_NOT_FOUND.",
++          "the web adapter reports a missing program as "+code+". An unavailable executor can return EXECUTOR_UNAVAILABLE before dispatch.") };
++      }
+       if (TARGET_NOTES[t.name] && !String(next.description || "").includes(TARGET_NOTES[t.name].trim())) {
+         next = { ...next, description: String(next.description || "") + TARGET_NOTES[t.name] };
+@@ -443,5 +451,7 @@
+   // 5. Item ③: notes.links / notes.search_omnisearch / notes.search_rest strict limit validation (1..500)
+   if (SIZE_CAPPED_NOTES_TOOLS.has(name) && args.limit !== undefined) {
+-    if (typeof args.limit !== "number" || !Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 500) {
++    const native = name !== "notes.search_omnisearch" && (props?.limit?.type === "string" || (Array.isArray(props?.limit?.type) && props.limit.type.includes("string")));
++    const n = native ? (typeof args.limit === "string" && /^\d+$/.test(args.limit) ? Number(args.limit) : NaN) : args.limit;
++    if (!Number.isSafeInteger(n) || n < 1 || n > 500) {
+       return makeErrorResult({
+         error_code: "INVALID_ARGUMENTS",
+@@ -449,5 +459,5 @@
+         received: args.limit,
+         allowed_range: "1..500",
+-        message: "Invalid limit '" + String(args.limit) + "'. limit must be an integer between 1 and 500.",
++        message: native ? "limit must be a decimal string from 1 to 500." : "limit must be an integer between 1 and 500.",
+       }, args);
+     }
+@@ -509,5 +519,5 @@
+   // 9. fetch.jina accept validation
+   if (name === "fetch.jina" && args.accept !== undefined) {
+-    const v = String(args.accept).trim().toLowerCase();
++    const v = args.accept;
+     if (!VALID_JINA_ACCEPT.has(v)) {
+       return makeErrorResult({
+@@ -534,6 +544,6 @@
+       }
+     }
+-    if (args.categories !== undefined && String(args.categories).trim() !== "") {
+-      const cats = String(args.categories).split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
++    if (args.categories !== undefined) {
++      const cats = typeof args.categories === "string" ? args.categories.split(",").map(s => s.trim()) : [""];
+       const invalid = cats.filter(c => !VALID_SEARXNG_CATEGORIES.has(c));
+       if (invalid.length > 0) {
+@@ -607,7 +617,7 @@
+   }
+   if (SIZE_CAPPED_NOTES_TOOLS.has(name)) {
+-    requestedLimit = typeof args.limit === "number" && Number.isSafeInteger(args.limit)
+-      ? args.limit
+-      : DEFAULT_NOTES_LIMIT;
++    const native = name !== "notes.search_omnisearch" && (upstreamSchema?.properties?.limit?.type === "string" || (Array.isArray(upstreamSchema?.properties?.limit?.type) && upstreamSchema.properties.limit.type.includes("string")));
++    requestedLimit = native ? Number(args.limit ?? (name === "notes.links" ? 200 : 100))
++      : Number.isSafeInteger(args.limit) ? args.limit : DEFAULT_NOTES_LIMIT;
+     if (name === "notes.search_omnisearch") {
+       delete forwardArgs.offset;
+@@ -965,5 +975,24 @@
+     const lim = requestedLimit || DEFAULT_NOTES_LIMIT;
+     const arrKeys = Object.keys(next).filter(k => Array.isArray(next[k]));
+-    if (arrKeys.length > 0) {
++    if (name === "notes.links" && Array.isArray(next.broken_targets) && Number.isSafeInteger(next.broken_count)) {
++      // The upstream cursor refers to its full page, before our byte cap.
++      const offset = Number(next.offset ?? args.offset ?? 0);
++      const page = next.broken_targets.slice(0,lim);
++      next.limit = lim;
++      next.total_count = next.broken_count;
++      next.broken_targets = page;
++      for (;;) {
++        const end = offset + page.length;
++        next.returned_count = page.length;
++        next.truncated = end < next.broken_count;
++        next.next_offset = next.truncated ? String(end) : null;
++        if (Buffer.byteLength(JSON.stringify(next), "utf8") <= MAX_RESULT_BYTES) break;
++        if (page.length <= 1) return makeErrorResult({
++          error_code:"RESULT_TOO_LARGE", message:"A single link exceeds the response limit. Narrow the vault.",
++        },args);
++        page.length = Math.floor(page.length / 2);
++      }
++      changed = true;
++    } else if (arrKeys.length > 0) {
+       let maxTotal = 0, maxReturned = 0, didTruncate = Boolean(next.truncated);
+       for (const arrKey of arrKeys) {

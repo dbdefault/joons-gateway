@@ -1,0 +1,99 @@
+--- a/j3_fixes.mjs
++++ b/j3_fixes.mjs
+@@ -3 +3 @@
+-import { fileFailureData, directoryFailure, emptySearchResult, environmentResult } from "./feedback.mjs";
++import { fileFailureData, directoryFailure, emptySearchResult, environmentResult, providerInput, encodeProviderArgs, providerResult, providerError, cleanDuplicateScan, resultTrace, causeLine } from "./feedback.mjs";
+@@ -33 +33 @@
+-  "gateway.audit.tool_name": "Filter audit records by tool name (dotted name or underscore alias).",
++  "gateway.audit.tool_name": "Filter by dotted name or underscore alias. HTTP denials use http.mcp or http_mcp.",
+@@ -65 +65,11 @@
+-  "exec.env": " Values are redacted. Only OS, PROCESSOR_ARCHITECTURE and NUMBER_OF_PROCESSORS may show a validated value on explicit lookup. Use exec.which to locate programs.",
++  "search.web": " query is the search text. target_region chooses the market. egress_require constrains egress. fallback=deny pins a route. min_results is an integer threshold of at least 1.",
++  "search.perq": " limit is the maximum number of returned results.",
++  "search.searxng_global": " Use lowercase time_range. Omit categories for an engine-only filter. Check additional_engines.",
++  "search.searxng_cn": " Use lowercase time_range. Omit categories for an engine-only filter. Check additional_engines.",
++  "gateway.audit": " Only gateway traces with audit_recorded=true refer to saved requests. HTTP denials use tool_name=http.mcp.",
++  "browser.lightpanda": " --wait-ms can expire before the first HTTP response. A fetch with http_status 0 is incomplete.",
++  "browser.playwright_mcp": " Use a numeric --port from 0 through 65535. Windows batch arguments cannot contain newlines.",
++  "browser.playwright_headless": " Windows batch arguments cannot contain newlines.",
++  "notes.search_cli": " Windows queries allow up to 4000 UTF-16 units and 8000 UTF-8 bytes.",
++  "exec.which": " Matches use PATH order without duplicate path spellings.",
++  "exec.env": " Approval still applies because even variable names and presence are sensitive. Values are redacted. Only OS, PROCESSOR_ARCHITECTURE and NUMBER_OF_PROCESSORS may show a validated value on explicit lookup. Use exec.which to locate programs.",
+@@ -136 +146 @@
+-    audit_recorded: true,
++    audit_recorded: false,
+@@ -153 +163,4 @@
+-      aliases.push({ ...t, name: alias });
++      const description = typeof t.description === "string" ? t.description.replace(
++        /\b[a-z][a-z0-9]*\.[a-z][a-z0-9_]*\b/g, tool => seen.has(tool) ? toChatGPTToolName(tool) : tool
++      ) : t.description;
++      aliases.push({ ...t, name: alias, description });
+@@ -223,0 +237,3 @@
++      if (t.name === "exec.env") {
++        next = { ...next, annotations: { ...next.annotations, destructiveHint: false, idempotentHint: true } };
++      }
+@@ -233 +249 @@
+-  const firstLine = msg.split(/\r?\n/).find(l => l.trim()) || code;
++  const firstLine = causeLine(msg) || code;
+@@ -335,0 +352,2 @@
++  const preflight = providerInput(name,args);
++  if (preflight) return makeErrorResult(preflight,args);
+@@ -393 +411 @@
+-    if (knownTools && knownTools.size > 0 && !knownTools.has(canonical)) {
++    if (canonical !== "http.mcp" && knownTools && knownTools.size > 0 && !knownTools.has(canonical)) {
+@@ -562 +580 @@
+-  let forwardArgs = { ...args };
++  let forwardArgs = { ...encodeProviderArgs(name,args) };
+@@ -609,0 +628,2 @@
++  const cause = providerError(name,cleanMsg);
++  if (cause) return makeErrorResult({ ...cause, ...(err?.data?.joons_trace ? {joons_trace:err.data.joons_trace} : {}) },args);
+@@ -641 +661 @@
+-  let message = cleanMsg.slice(0, 1500);
++  let message = causeLine(cleanMsg);
+@@ -723 +743,6 @@
+-  if (name === "exec.env") return environmentResult(args, result);
++  if (name === "exec.env") {
++    const invalid = providerInput(name,args);
++    if (invalid) return makeErrorResult(invalid,args);
++    return environmentResult(args, result);
++  }
++  result = providerResult(name,args,result);
+@@ -748 +773 @@
+-      if (!is7zWarning && (!isError || next.ok !== false)) {
++      if (!is7zWarning && !cleanDuplicateScan(name,next,isError) && (!isError || next.ok !== false)) {
+@@ -795 +820 @@
+-  if (name === "files.dupes" && typeof next.stdout === "string" && next.stdout.includes("Results of searching []")) {
++  if (name === "files.dupes" && next.error_code !== "PERMISSION_DENIED" && typeof next.stdout === "string" && next.stdout.includes("Results of searching []")) {
+@@ -894,24 +918,0 @@
+-    }
+-  }
+-
+-  // 11. search.searxng_global / search.searxng_cn unknown engines detection
+-  if ((name === "search.searxng_global" || name === "search.searxng_cn") && typeof args?.engines === "string" && args.engines.trim()) {
+-    const requested = args.engines.split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+-    const executed = (next.engine_status?.engines || []).map(e => String(e?.engine || "").toLowerCase()).filter(Boolean);
+-    let unresponsive = [];
+-    try {
+-      const raw = typeof next.raw_body === "string" ? JSON.parse(next.raw_body) : null;
+-      unresponsive = (raw?.unresponsive_engines || []).map(u => String(Array.isArray(u) ? u[0] : u).toLowerCase());
+-    } catch {}
+-    const knownInResp = new Set([...executed, ...unresponsive]);
+-    const ignored = requested.filter(r => !knownInResp.has(r));
+-    if (ignored.length > 0) {
+-      next.ok = false;
+-      next.error_code = "INVALID_ENGINE";
+-      next.reason_code = "INVALID_ENGINE";
+-      next.requested_engines = requested;
+-      next.ignored_unknown_engines = ignored;
+-      next.executed_engines = executed;
+-      next.message = "Unknown or ignored engine(s): " + ignored.join(", ") + ". Executed engines instead: " + executed.join(", ");
+-      isError = true;
+-      changed = true;
+@@ -1007 +1008 @@
+-    const firstLine = msg.split(/\r?\n/).find(l => l.trim()) || code;
++    const firstLine = causeLine(msg) || code;
+@@ -1014 +1015,3 @@
+-    if (!next.joons_trace) { next.joons_trace = makeProxyTrace(args, "response"); changed = true; }
++    const trace = resultTrace(result);
++    if (trace) { next.joons_trace = trace; changed = true; }
++    else if (!next.joons_trace) { next.joons_trace = makeProxyTrace(args, "response"); changed = true; }

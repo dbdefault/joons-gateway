@@ -1,0 +1,24 @@
+--- a/chatgpt_categories.mjs
++++ b/chatgpt_categories.mjs
+@@ -395,4 +395,21 @@
+   const unavailable = unavailableOf(availability, tool.name);
+   if (unavailable) {
++    // The availability gate must not dispatch, even for a malformed call.
++    const params=args.arguments||{};
++    let field;
++    if ((tool.name==="watch.changedetection" || tool.name==="cn.wechat") && Object.hasOwn(params,"path")) {
++      const path=params.path;
++      const route=typeof path==="string" ? path.split("?",1)[0] : "";
++      if (!route.startsWith("/") || /[\s\p{Cc}#]/u.test(path) || route.includes("//") || route.includes("\\") ||
++          route.split("/").some(part=>part.replace(/%2e/gi,".")==="..")) field="path";
++    }
++    if (tool.name==="download.aria2" && Object.hasOwn(params,"method") &&
++        (typeof params.method!=="string" || !/^(?:aria2|system)\.[a-zA-Z][a-zA-Z0-9]*$/u.test(params.method))) field="method";
++    if(field) {
++      const message=field==="path" ? "Use a path starting with / without spaces, parent segments, repeated separators, backslashes or fragments."
++        : "Use an aria2 or system RPC method without whitespace.";
++      return categoryError("INVALID_ARGUMENT",message,{tool:tool.name,field,message,reason_code:"INVALID_ARGUMENTS",
++        available:false,unavailable_reason:unavailable,dispatched:false});
++    }
+     return categoryError("EXECUTOR_UNAVAILABLE", unavailable,
+       {tool:tool.name, available:false, dispatched:false});

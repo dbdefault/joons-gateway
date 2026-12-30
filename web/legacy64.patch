@@ -1,0 +1,26 @@
+--- a/web.mjs
++++ b/web.mjs
+@@ -1,2 +1,3 @@
+ import express from "express";
++import {mcpBodyParser, withWriteLimits, rejectOversizeWrite} from "./legacy64.mjs";
+ import cors from "cors";
+@@ -290,3 +291,3 @@
+   app.use((req, res, next) => req.joons.router(req, res, next));
+-  app.post("/mcp",bearer,express.json({limit:"64kb"}),async(req,res)=>{
++  app.post("/mcp",bearer,mcpBodyParser(express),async(req,res)=>{
+     const server=new Server({name:SELF_PC,title:SELF_PC,version:"261218"},{capabilities:{tools:{}}});
+@@ -300,3 +301,3 @@
+     }
+-    server.setRequestHandler(ListToolsRequestSchema,()=>forward(async c=>{const result=await c.listTools();return chatGPT?categoryToolList(result,availability()):result}));
++    server.setRequestHandler(ListToolsRequestSchema,()=>forward(async c=>{const result=withWriteLimits(await c.listTools());return chatGPT?categoryToolList(result,availability()):result}));
+     server.setRequestHandler(CallToolRequestSchema,async({params})=>{
+@@ -304,3 +305,3 @@
+       if(chatGPT&&isCategoryTool(params.name)){
+-        const listed=await forward(c=>c.listTools());
++        const listed=withWriteLimits(await forward(c=>c.listTools()));
+         const resolved=resolveCategoryCall(params.name,args,listed,availability());
+@@ -311,2 +312,4 @@
+       if(name==='gateway.revoke'&&!/^web-[a-f0-9]{64}$/.test(args.client_id))throw Error('Choose a web client');
++      const oversized=rejectOversizeWrite(name,args);
++      if(oversized)return oversized;
+       const result=await forward(c=>c.callTool({name,arguments:args}));

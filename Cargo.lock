@@ -1371,6 +1371,7 @@ dependencies = [
  "hex",
  "jsonwebtoken",
  "notify",
+ "regex",
  "reqwest",
  "rmcp",
  "rusqlite",

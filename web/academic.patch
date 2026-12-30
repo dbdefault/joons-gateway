@@ -1,0 +1,9 @@
+--- a/j3_fixes.mjs
++++ b/j3_fixes.mjs
+@@ -64,0 +65,3 @@
++  "search.crossref": " Keyword candidates only, even for a DOI. Never assume the first result is correct. For a known DOI use fetch.jina at https://api.crossref.org/works/{doi} and compare message.DOI.",
++  "fetch.jina": " For a Crossref single work check doi_check and compare message.DOI with the requested DOI. A reader HTTP 200 alone is insufficient.",
++  "search.guide": " See academic_guidance for DOI verification and title searches.",
+@@ -71 +74 @@
+-  "search.semantic_scholar": " [Seattle only: NOT_CONFIGURED on other targets.]",
++  "search.semantic_scholar": " [Seattle only: NOT_CONFIGURED on other targets.] The first result may be commentary. Verify title, authors, year and externalIds.DOI. Stop on 429.",

@@ -1,0 +1,43 @@
+--- a/web.mjs
++++ b/web.mjs
+@@ -45,2 +45,2 @@
+-import {formatFailure,searchFeedback} from './feedback.mjs';
++import {formatFailure,searchFeedback,MAX_REQUEST_BYTES,requestBodyError,webWriteHint,contentLimitError,fileFailureData} from './feedback.mjs';
+ import {categoryToolList,isCategoryTool,resolveCategoryCall} from './chatgpt_categories.mjs';
+@@ -291,7 +291,7 @@
+   app.use((req, res, next) => req.joons.router(req, res, next));
+-  const parseMcp=express.json({limit:2097152});
++  const parseMcp=express.json({limit:MAX_REQUEST_BYTES});
+   app.post("/mcp",bearer,(req,res,next)=>parseMcp(req,res,e=>{
+     if(!e)return next();
+     const large=e.type==="entity.too.large";
+-    return res.status(large?413:400).json({error_code:large?"REQUEST_TOO_LARGE":"INVALID_JSON",max_request_bytes:2097152});
++    return res.status(large?413:400).json(requestBodyError(large));
+   }),async(req,res)=>{
+@@ -323,5 +323,7 @@
+       }
+-      if(['notes.write','files.write','wiki.write'].includes(name) && typeof args.content==='string' && Buffer.byteLength(args.content)>1048576){
+-        return formatFailure(response25({ok:false,error_code:'CONTENT_TOO_LARGE',max_content_bytes:1048576,error:'Split UTF-8 text before sending. No write attempted.'},true));
+-      }
++      const sizeError=contentLimitError(name,args.content);
++      if(sizeError){
++        const failure=formatFailure(response25(sizeError,true));
++        return chatGPT?clientFeedback(failure):failure;
++      }
+       let result;
+@@ -369,7 +371,5 @@
+ function failure25(err){
+-  const message=String(err?.message??err);
+-  const code=message.match(/(?:^|:\s+)(WIKI_ROOT_REQUIRED|VAULT_NOT_FOUND|FILE_NOT_FOUND|PARENT_DIRECTORY_NOT_FOUND|FILE_ALREADY_EXISTS|PERMISSION_DENIED|INVALID_PATH|WRITE_OUTCOME_UNKNOWN|VERSION_MISMATCH)(?=:|$)/)?.[1] ??
+-    (message.includes('version mismatch; read the file before retrying')?'VERSION_MISMATCH':null);
+-  if(!code)throw err;
+-  return response25({ok:false,error_code:code,reason_code:code,message:message.slice(message.indexOf(code),message.indexOf(code)+512)},true);
++  const data=fileFailureData(err);
++  if(!data)throw err;
++  return response25(data,true);
+ }
+@@ -396,3 +396,2 @@
+-    if(['files.write','notes.write'].includes(t.name))hint=' Maximum 1 MiB UTF-8 content, 2 MiB JSON body. For larger files split at character boundaries, create once then files.write append with expected_version set to the latest successful version_token. Only fetch files.read mode=info if the token is missing. On timeout or uncertain write, verify content before retrying.';
+-    if(t.name==='wiki.write')hint=' Use an absolute dedicated wiki vault. Source repository aliases are rejected. Check absolute_path in the receipt. Maximum 1 MiB UTF-8.';
++    hint ||= webWriteHint(t.name);
+     if(t.name==='notes.search_rg')hint=' Omit links by default. The only explicit value is follow, for approved link targets only. Optional folder is vault-relative. When truncated, pass next_offset back as offset with the same query and folder. Restart after edits.';

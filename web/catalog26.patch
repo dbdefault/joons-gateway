@@ -1,0 +1,24 @@
+--- a/web.mjs
++++ b/web.mjs
+@@ -385,5 +385,9 @@
+     if(t.name==='files.search')return {...t,description:t.description.replace('for files.read/write.', 'for files.read. Before writing, verify the approved original absolute path without symlinks.')};
+     if(t.name==='feed.rsshub')hint=' For only the latest item, append ?limit=1 to a route without query parameters, or &limit=1 to an existing query.';
+-    if(['screen.grim','screen.maim','screen.scrot'].includes(t.name))hint=' Explicitly select a compatible Linux target_pc with an active '+(t.name==='screen.grim'?'Wayland':'X11')+' session.';
++    if(['screen.grim','screen.maim','screen.scrot'].includes(t.name)){
++      hint=' Explicitly select a compatible Linux target_pc with an active '+(t.name==='screen.grim'?'Wayland':'X11')+' session.';
++      return {...t, annotations:{...t.annotations,readOnlyHint:false,idempotentHint:false,destructiveHint:true},
++        description:t.description+hint+' Can save a screenshot to disk. Confirm the destination before capture. scrot and grim may create a file even when no filename is supplied.'};
++    }
+     if(t.name==='gateway.audit')hint=' Filters apply to records. A global summary covers all records, even when the filtered page is empty.';
+     if(t.name==='notes.links')hint=' File path checks do not validate heading or block anchors.';
+@@ -391,8 +395,8 @@
+     if(t.name==='check.status')hint=' Fleet includes the collector only when selected by its configured local entry.';
+     if(t.name==='notes.guide')hint=' Use topic=vaults for registered repository names on Seattle and BRAIN.';
+-    if(['files.write','notes.write'].includes(t.name))hint=' Maximum 1 MiB UTF-8 content, 2 MiB JSON body. For larger files split at character boundaries, create once then files.write append with expected_version from files.read mode=info (version_token). Use the newest version_token after every chunk. If missing, re-read info. On timeout or uncertain write, verify content before retrying.';
++    if(['files.write','notes.write'].includes(t.name))hint=' Maximum 1 MiB UTF-8 content, 2 MiB JSON body. For larger files split at character boundaries, create once then files.write append with expected_version set to the latest successful version_token. Only fetch files.read mode=info if the token is missing. On timeout or uncertain write, verify content before retrying.';
+     if(t.name==='wiki.write')hint=' Use an absolute dedicated wiki vault. Source repository aliases are rejected. Check absolute_path in the receipt. Maximum 1 MiB UTF-8.';
+     if(t.name==='notes.search_rg')hint=' Omit links by default. The only explicit value is follow, for approved link targets only. Optional folder is vault-relative. When truncated, pass next_offset back as offset with the same query and folder. Restart after edits.';
+-    if(t.name==='deploy.versions')hint=' Optional module filters the result. Use host or group to narrow the inventory.';
++    if(t.name==='deploy.versions')hint=' Optional module filters eligible hosts. Verify the installed module name and commit, not just installed=true. Use host or group to narrow the inventory.';
+     return hint?{...t,description:t.description+hint}:t;
+   })};

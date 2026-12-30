@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, prelude::*};
 
 use joons_gateway::admin::{AdminCommand, run_admin};
 use joons_gateway::error::GatewayError;
@@ -41,10 +41,21 @@ enum Command {
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .with_target(false)
+    // rmcp logs full request/response bodies, including errors at WARN.
+    // A verbose environment setting must not re-enable those events.
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::filter::filter_fn(|meta| {
+            meta.target().split("::").next() != Some("rmcp")
+                && !meta
+                    .module_path()
+                    .is_some_and(|path| path.starts_with("rmcp::"))
+        }))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_target(false),
+        )
         .try_init();
 }
 

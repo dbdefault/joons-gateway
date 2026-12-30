@@ -18,13 +18,6 @@ impl VerifiedCaller {
     pub fn has_scope(&self, required: &str) -> bool {
         self.scopes.iter().any(|s| s == required)
     }
-
-    pub fn audit_identity_tag(&self) -> String {
-        format!(
-            "iss={} sub={} client_id={}",
-            self.issuer, self.subject, self.client_id
-        )
-    }
 }
 
 /// Upstream OAuth 2.1 / OIDC Bearer JWT verifier backed by `jsonwebtoken` and external JWKS.

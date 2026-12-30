@@ -129,7 +129,7 @@ async fn oauth_bearer_guard(
             "denied",
             None,
             0,
-            &format!("missing mcp:admin scope; {}", caller.audit_identity_tag()),
+            "missing mcp:admin scope",
         );
         return (
             StatusCode::FORBIDDEN,
@@ -149,10 +149,7 @@ async fn oauth_bearer_guard(
                 "denied",
                 None,
                 0,
-                &format!(
-                    "inactive or unauthorized client; {}",
-                    caller.audit_identity_tag()
-                ),
+                "inactive or unauthorized client",
             );
             return (
                 StatusCode::FORBIDDEN,
@@ -169,10 +166,7 @@ async fn oauth_bearer_guard(
                 "denied",
                 None,
                 0,
-                &format!(
-                    "unapproved or unregistered client; {}",
-                    caller.audit_identity_tag()
-                ),
+                "unapproved or unregistered client",
             );
             return (
                 StatusCode::FORBIDDEN,
@@ -206,7 +200,7 @@ async fn oauth_bearer_guard(
             "denied",
             None,
             0,
-            &format!("{}; {}", err, caller.audit_identity_tag()),
+            &err.to_string(),
         );
         return (
             StatusCode::FORBIDDEN,
@@ -285,6 +279,7 @@ async fn healthz(State(runtime): State<Arc<GatewayRuntime>>) -> impl IntoRespons
         "commit": BUILD_COMMIT,
         "oauth_mode": runtime.oauth.mode_label(),
         "modules_running": reg.statuses.iter().filter(|m| m.running).count(),
+        "modules_down": reg.statuses.iter().filter(|m| m.enabled && !m.running).count(),
         "downstream_tools": reg.tool_routes.len()
     }))
 }
@@ -372,8 +367,15 @@ pub async fn serve_http(
     let mut rx = runtime.config.subscribe();
     let rt_reload = Arc::clone(&runtime);
     tokio::spawn(async move {
-        while let Ok(next_cfg) = rx.recv().await {
-            rt_reload.apply_config_reload(&next_cfg).await;
+        loop {
+            match rx.recv().await {
+                Ok(next_cfg) => rt_reload.apply_config_reload(&next_cfg).await,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let latest = rt_reload.config.snapshot();
+                    rt_reload.apply_config_reload(&latest).await;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
         }
     });
 

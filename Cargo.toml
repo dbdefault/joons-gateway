@@ -15,6 +15,7 @@ clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 jsonwebtoken = "9"
 notify = "8"
+regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rmcp = { version = "=3.16.0", default-features = false, features = ["server", "client", "transport-io", "transport-child-process", "transport-streamable-http-server", "transport-streamable-http-server-session", "transport-streamable-http-client", "transport-streamable-http-client-reqwest", "macros", "schemars", "tower"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

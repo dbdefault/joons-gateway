@@ -1,0 +1,15 @@
+--- a/web.mjs
++++ b/web.mjs
+@@ -46 +46 @@
+-import {formatFailure,searchFeedback} from './feedback.mjs';
++import {vaultFeedback,formatFailure,searchFeedback} from './feedback.mjs';
+@@ -332,0 +333,2 @@
++      const canList = toolSchemaCache.has("notes.vaults");
++      const listing = canList && name==="notes.guide" && args.topic==="vaults";
+@@ -337 +339 @@
+-      try{result=await forward(c=>c.callTool({name,arguments:forwardArgs}));}
++      try{result=listing ? await vaultFeedback(forward,args) : await forward(c=>c.callTool({name,arguments:forwardArgs}));}
+@@ -340,0 +343,3 @@
++      if(canList && !listing && result.isError && result.structuredContent?.error_code==='VAULT_NOT_FOUND' && name.startsWith('notes.')){
++        result=await vaultFeedback(forward,args,result);
++      }

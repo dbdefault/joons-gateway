@@ -45,6 +45,9 @@ pub enum AdminCommand {
         tool_name: Option<String>,
         #[arg(long)]
         outcome: Option<String>,
+        /// Exact lowercase UUID v4 from gateway response metadata.
+        #[arg(long)]
+        request_id: Option<String>,
     },
     /// Approve a pending ticket locally with independent owner token verification and audit logging.
     ApproveLocal {
@@ -170,7 +173,7 @@ pub fn run_admin(config_path: &Path, cmd: AdminCommand) -> Result<(), GatewayErr
                 "ok",
                 None,
                 0,
-                &format!("allowed callback uri={uri}"),
+                "allowed callback",
             );
             println!(
                 "{}",
@@ -191,7 +194,11 @@ pub fn run_admin(config_path: &Path, cmd: AdminCommand) -> Result<(), GatewayErr
                 "ok",
                 None,
                 0,
-                &format!("removed callback uri={uri}"),
+                if removed {
+                    "removed callback"
+                } else {
+                    "callback was absent"
+                },
             );
             println!(
                 "{}",
@@ -207,12 +214,14 @@ pub fn run_admin(config_path: &Path, cmd: AdminCommand) -> Result<(), GatewayErr
             client_id,
             tool_name,
             outcome,
+            request_id,
         } => {
-            let (records, summary) = store.list_audit_filtered(
+            let (records, summary) = store.list_audit_matching(
                 limit,
                 client_id.as_deref(),
                 tool_name.as_deref(),
                 outcome.as_deref(),
+                request_id.as_deref(),
             )?;
             println!(
                 "{}",

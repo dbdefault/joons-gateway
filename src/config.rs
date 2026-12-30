@@ -143,7 +143,7 @@ pub struct HostConfig {
     pub local: bool,
     #[serde(default)]
     pub default: bool,
-    /// Vault folder injected into Obsidian tools when the caller omits it.
+    /// Default filesystem vault for ordinary notes and wiki.sources only.
     #[serde(default)]
     pub default_vault: Option<String>,
     #[serde(default)]

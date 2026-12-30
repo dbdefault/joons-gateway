@@ -69,6 +69,10 @@
           "tool_name": {
             "type": "string"
           },
+          "request_id": {
+            "type": "string",
+            "description": "Exact lowercase UUID v4 from a gateway trace"
+          },
           "outcome": {
             "type": "string",
             "enum": [

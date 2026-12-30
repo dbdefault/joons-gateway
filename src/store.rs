@@ -43,6 +43,30 @@ pub struct ApprovalRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditTrace {
+    pub request_id: String,
+    pub requested_host: Option<String>,
+    pub resolved_host: Option<String>,
+    pub executed_on: Option<String>,
+    pub host_os: Option<String>,
+    pub phase: String,
+    pub outcome: String,
+    pub elapsed_ms: i64,
+    pub dispatch_ms: Option<i64>,
+    pub audit_recorded: bool,
+}
+
+impl AuditTrace {
+    pub fn valid_id(value: &str) -> bool {
+        uuid::Uuid::parse_str(value).is_ok_and(|id| {
+            id.get_version_num() == 4
+                && id.get_variant() == uuid::Variant::RFC4122
+                && id.to_string() == value
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditRecord {
     pub id: i64,
     pub ts: i64,
@@ -54,6 +78,8 @@ pub struct AuditRecord {
     pub ticket_id: Option<String>,
     pub latency_ms: i64,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<AuditTrace>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +177,17 @@ impl StateStore {
             );
 
             CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts DESC);
+
+            CREATE TABLE IF NOT EXISTS audit_invocations (
+                audit_id INTEGER PRIMARY KEY REFERENCES audit_log(id) ON DELETE CASCADE,
+                request_id TEXT NOT NULL UNIQUE,
+                requested_host TEXT,
+                resolved_host TEXT,
+                executed_on TEXT,
+                host_os TEXT,
+                phase TEXT NOT NULL,
+                dispatch_ms INTEGER
+            );
             ",
         )
         .map_err(|e| GatewayError::Storage(format!("failed to initialize schema: {e}")))?;
@@ -590,11 +627,40 @@ impl StateStore {
         latency_ms: i64,
         detail: &str,
     ) -> Result<(), GatewayError> {
-        let conn = self
+        self.record_correlated(
+            client_id,
+            tool_name,
+            target,
+            module_name,
+            outcome,
+            ticket_id,
+            latency_ms,
+            detail,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_correlated(
+        &self,
+        client_id: &str,
+        tool_name: &str,
+        target: &str,
+        module_name: &str,
+        outcome: &str,
+        ticket_id: Option<&str>,
+        latency_ms: i64,
+        detail: &str,
+        trace: Option<&AuditTrace>,
+    ) -> Result<(), GatewayError> {
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| GatewayError::Storage("lock poisoned".into()))?;
-        conn.execute(
+        let tx = conn
+            .transaction()
+            .map_err(|e| GatewayError::Storage(e.to_string()))?;
+        tx.execute(
             "INSERT INTO audit_log (ts, client_id, tool_name, target, module_name, outcome, ticket_id, latency_ms, detail)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
@@ -610,7 +676,27 @@ impl StateStore {
             ],
         )
         .map_err(|e| GatewayError::Storage(e.to_string()))?;
-        Ok(())
+        if let Some(trace) = trace {
+            let audit_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO audit_invocations
+                 (audit_id,request_id,requested_host,resolved_host,executed_on,host_os,phase,dispatch_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    audit_id,
+                    trace.request_id,
+                    trace.requested_host,
+                    trace.resolved_host,
+                    trace.executed_on,
+                    trace.host_os,
+                    trace.phase,
+                    trace.dispatch_ms,
+                ],
+            )
+            .map_err(|e| GatewayError::Storage(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| GatewayError::Storage(e.to_string()))
     }
 
     pub fn list_audit(
@@ -627,24 +713,62 @@ impl StateStore {
         tool_name: Option<&str>,
         outcome: Option<&str>,
     ) -> Result<(Vec<AuditRecord>, AuditSummary), GatewayError> {
+        self.list_audit_matching(limit, client_id, tool_name, outcome, None)
+    }
+
+    pub fn list_audit_matching(
+        &self,
+        limit: usize,
+        client_id: Option<&str>,
+        tool_name: Option<&str>,
+        outcome: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Result<(Vec<AuditRecord>, AuditSummary), GatewayError> {
+        if request_id.is_some_and(|value| !AuditTrace::valid_id(value)) {
+            return Err(GatewayError::InvalidRequest("invalid request_id".into()));
+        }
         let conn = self
             .conn
             .lock()
             .map_err(|_| GatewayError::Storage("lock poisoned".into()))?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, ts, client_id, tool_name, target, module_name, outcome, ticket_id, latency_ms, detail
-                 FROM audit_log
+        // Apply the exact, indexed lookup before the caller's limit.
+        let lookup = if request_id.is_some() {
+            "AND a.id = (SELECT audit_id FROM audit_invocations WHERE request_id = ?5)"
+        } else {
+            "AND ?5 IS NULL"
+        };
+        let sql = format!(
+                "SELECT a.id, ts, client_id, tool_name, target, module_name, outcome, ticket_id, latency_ms, detail,
+                         t.request_id, t.requested_host, t.resolved_host, t.executed_on, t.host_os, t.phase, t.dispatch_ms
+                 FROM audit_log a LEFT JOIN audit_invocations t ON t.audit_id=a.id
                  WHERE (?2 IS NULL OR client_id = ?2)
                    AND (?3 IS NULL OR tool_name = ?3)
                    AND (?4 IS NULL OR outcome = ?4)
-                 ORDER BY id DESC LIMIT ?1",
-            )
+                   {lookup}
+                 ORDER BY a.id DESC LIMIT ?1");
+        let mut stmt = conn
+            .prepare(&sql)
             .map_err(|e| GatewayError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map(
-                params![limit as i64, client_id, tool_name, outcome],
+                params![limit as i64, client_id, tool_name, outcome, request_id],
                 |row| {
+                    let trace = if let Some(request_id) = row.get::<_, Option<String>>(10)? {
+                        Some(AuditTrace {
+                            request_id,
+                            requested_host: row.get(11)?,
+                            resolved_host: row.get(12)?,
+                            executed_on: row.get(13)?,
+                            host_os: row.get(14)?,
+                            phase: row.get(15)?,
+                            outcome: row.get(6)?,
+                            elapsed_ms: row.get(8)?,
+                            dispatch_ms: row.get(16)?,
+                            audit_recorded: true,
+                        })
+                    } else {
+                        None
+                    };
                     Ok(AuditRecord {
                         id: row.get(0)?,
                         ts: row.get(1)?,
@@ -655,6 +779,7 @@ impl StateStore {
                         outcome: row.get(6)?,
                         ticket_id: row.get(7)?,
                         latency_ms: row.get(8)?,
+                        trace,
                         detail: row.get(9)?,
                     })
                 },

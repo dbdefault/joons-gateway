@@ -1,0 +1,23 @@
+--- a/web.mjs
++++ b/web.mjs
+@@ -48 +48 @@
+-import {formatFailure,searchFeedback,MAX_REQUEST_BYTES,requestBodyError,webWriteHint,contentLimitError,fileFailureData} from './feedback.mjs';
++import {vaultFeedback,formatFailure,searchFeedback,MAX_REQUEST_BYTES,requestBodyError,webWriteHint,contentLimitError,fileFailureData} from './feedback.mjs';
+@@ -338,2 +338,2 @@
+-      const listing=name==='notes.guide' && args.topic==='vaults';
+-      if(listing){args={...args};delete args.topic;}
++      const canList = toolSchemaCache.has("notes.vaults");
++      const listing = canList && name==="notes.guide" && args.topic==="vaults";
+@@ -351 +351 @@
+-      try{result=await forward(c=>c.callTool({name,arguments:forwardArgs}));}
++      try{result=listing ? await vaultFeedback(forward,args) : await forward(c=>c.callTool({name,arguments:forwardArgs}));}
+@@ -355,6 +355,3 @@
+-      if(result.isError && result.structuredContent?.error_code==='VAULT_NOT_FOUND' && name.startsWith('notes.')){
+-        const target=args.target_pc??'JOONS-BRAIN';
+-        const names=Object.hasOwn(vaultNames25,target)?vaultNames25[target]:[];
+-        result=response25({...result.structuredContent,target_pc:target,registered_names:names,hint:'Check notes.guide with topic=vaults for this target. Specify vault and target_pc explicitly.'},true);
+-      }
+-      if(!result.isError && listing)result=response25({registered_names:vaultNames25,usage:'Specify target_pc and vault explicitly. notes.search_cli uses a running Obsidian vault name.'});
++      if(canList && !listing && result.isError && result.structuredContent?.error_code==='VAULT_NOT_FOUND' && name.startsWith('notes.')){
++        result=await vaultFeedback(forward,args,result);
++      }

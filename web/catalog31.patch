@@ -1,0 +1,12 @@
+--- a/web.mjs
++++ b/web.mjs
+@@ -395,8 +395,7 @@
+-    if(t.name==='check.status')hint=' Fleet includes the collector only when selected by its configured local entry.';
+     if(t.name==='notes.guide')hint=' Use topic=vaults for registered repository names on Seattle and BRAIN.';
+     if(['files.write','notes.write'].includes(t.name))hint=' Maximum 1 MiB UTF-8 content, 2 MiB JSON body. For larger files split at character boundaries, create once then files.write append with expected_version set to the latest successful version_token. Only fetch files.read mode=info if the token is missing. On timeout or uncertain write, verify content before retrying.';
+     if(t.name==='wiki.write')hint=' Use an absolute dedicated wiki vault. Source repository aliases are rejected. Check absolute_path in the receipt. Maximum 1 MiB UTF-8.';
+     if(t.name==='notes.search_rg')hint=' Omit links by default. The only explicit value is follow, for approved link targets only. Optional folder is vault-relative. When truncated, pass next_offset back as offset with the same query and folder. Restart after edits.';
+-    if(t.name==='deploy.versions')hint=' Optional module filters eligible hosts. Verify the installed module name and commit, not just installed=true. Use host or group to narrow the inventory.';
++    if(t.name==='deploy.versions')hint=' Use host or group to narrow the inventory.';
+     return hint?{...t,description:t.description+hint}:t;
+   })};

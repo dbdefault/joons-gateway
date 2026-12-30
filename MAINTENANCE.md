@@ -48,7 +48,28 @@ In ticket mode, a sensitive call returns `approval_pending`, a ticket ID, expiry
 
 `direct_execution = true` is a startup-only trust decision: authorized administrators bypass per-operation tickets, including management changes; startup invalidates unused tickets and approval endpoints are absent. OAuth, client, policy and audit checks remain. It is not a troubleshooting shortcut.
 
-Only modules named `joons-files`, `joons-obsidian`, `joons-hands`, `joons-phone`, or `joons-exec` support gateway `target_pc` routing when hosts are configured. No hosts means legacy local operation. The selected default or explicit host is bound to ticket and audit target; local uses the running module, remote starts the configured module executable with fixed `serve` over SSH stdio MCP. There is no fallback to another host. Obsidian gets `default_vault` when omitted except for `notes.search_cli`. This routing is separate from a module's `target` metadata and from its internal operations. See `is_routable_module`, `GatewayServer::invoke_inner`, and `ModuleRegistry::call_downstream`.
+Gateway `target_pc` routing covers `joons-files`, `joons-obsidian`, `joons-hands`, `joons-phone`, `joons-exec`, and only `media.ytdlp` in `joons-search`. For `media.ytdlp`, omission keeps execution local (Seattle); remote hosts need a `joons-search` module command and `yt-dlp` available to the SSH account. No hosts means legacy local operation. The selected default or explicit host is bound to ticket and audit target; local uses the running module, remote starts the configured module executable with fixed `serve` over SSH stdio MCP. There is no fallback to another host. Obsidian gets `default_vault` when omitted except for `notes.search_cli`. This routing is separate from a module's `target` metadata and from its internal operations. See `routes_pc`, `GatewayServer::invoke_inner`, and `ModuleRegistry::call_downstream`.
+
+### Check one call across a mixed deployment
+
+Use the exact lowercase UUID v4 in the trace. The request filter combines
+with the other filters before the result limit. Only the returned records
+are filtered. Summary counters always describe the full history. Both
+direct calls and `menu.call` produce one row per invocation, including
+routing failures and pending approvals. An approval retry has its own ID.
+
+On first open the store adds `audit_invocations` using the existing audit
+row as a foreign key. Both inserts commit together. Older audit rows are
+preserved without a trace. There is no parsing of legacy error text or
+backfill of private data. The original `audit_log` columns remain usable
+by the prior binary. Use SQLite foreign keys during authorized retention
+work so deleting an audit row also removes its trace.
+
+Audit metadata does not include a callback URL, file path, payload or raw
+unrecognized PC name. Existing client attribution remains. Check the
+original receipt privately for the path. Transport or authorization
+failures before tool invocation do not have a tool request ID. If a client
+discards metadata, use an authorized audit query with its tool and outcome.
 
 ## Repair starting points and failure matrix
 
@@ -80,6 +101,8 @@ joons-gateway --config <config-path> admin audit --tool-name gateway.register --
 Health and metadata can be inspected only when authorized, for example `curl --fail --silent http://127.0.0.1:8780/healthz` and `curl --fail --silent http://127.0.0.1:8780/.well-known/oauth-protected-resource`, adjusted to the actual listener. These are live requests; neither proves a client can authenticate or a module can execute. Metadata advertises `resource`, `authorization_servers` and `mcp:admin`.
 
 ## MCP examples and local recovery
+
+MCP tool success allows `isError: false` or an omitted `isError`; neither alone proves the downstream operation succeeded.
 
 Use an already authorized MCP client and the actual server's discovered schemas. These are tool calls, not shell commands:
 
@@ -138,8 +161,8 @@ Read-only means no intended management change, not no writes at all: successful 
 
 ### `gateway.register`
 
-* **Inputs:** required `name` string, minimum length 1 in the advertised schema; optional `transport` enum `stdio|streamable-http`, `executable` string, `args` array of strings, `url`, `target`, `profile`, `revision` strings, and `approval_ticket` in ticket mode. The handler defaults to `stdio`, empty executable/URL, `["serve"]`, `local`, `read-only`, and `000000` respectively; unlike TOML registration, it cannot set `env` or `header_envs`.
-* **Validation and effect:** common authorization and ticket rules apply. This handler builds a runtime module config and syncs it without calling the full file-config `validate` function. Connection and MCP catalog probing determine status; the tool name's “verified” description is not independent verification of provenance, behavior or security. It replaces the same-name entry in a list derived from the file-config snapshot, potentially affecting other runtime-only changes. It returns `registered: true` even when probing fails; a prior healthy same-name module can be retained.
+* **Inputs** include a nonblank `name` and a transport. Omit `transport` to use `stdio` with a required `executable`. A `streamable-http` module needs an HTTP or HTTPS `url` with a host. Supply `args` as an array of strings (default `["serve"]`). The optional `target`, `profile` and `revision` strings default to `local`, `read-only` and `000000`. In ticket mode supply the `approval_ticket`. File-only settings such as `env` and `header_envs` are rejected.
+* **Validation and effect** follow the usual authorization and approval checks. The handler validates field types and the candidate file configuration before updating the live registry. Invalid manifests leave the registry unchanged. A valid request replaces the same-name entry in a list derived from the file snapshot, potentially affecting other runtime-only changes. Check module provenance separately. A probe can fail after validation even when `registered` is true. A prior healthy same-name module may remain active.
 * **Safe verification:** after an independently approved change, inspect the returned `module` status, then `gateway.modules`, logs and discovered names/schemas for expected revision, running state, tool count, `last_error`, and collisions. Only an explicitly authorized safe downstream call tests behavior. **Reversibility:** runtime changes can be replaced or removed by an authorized operation or config reload, but this does not undo actions already performed by a module; TOML is not updated and failed-probe retention is not a durable backup.
 
 ### `gateway.remove`

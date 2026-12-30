@@ -1,0 +1,9 @@
+--- a/j3_fixes.mjs
++++ b/j3_fixes.mjs
+@@ -3 +3 @@
+-import { fileFailureData, directoryFailure, emptySearchResult } from "./feedback.mjs";
++import { fileFailureData, directoryFailure, emptySearchResult, environmentResult } from "./feedback.mjs";
+@@ -64,0 +65 @@
++  "exec.env": " Values are redacted. Only OS, PROCESSOR_ARCHITECTURE and NUMBER_OF_PROCESSORS may show a validated value on explicit lookup. Use exec.which to locate programs.",
+@@ -721,0 +723 @@
++  if (name === "exec.env") return environmentResult(args, result);

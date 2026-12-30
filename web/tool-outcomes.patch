@@ -1,0 +1,37 @@
+--- a/j3_fixes.mjs
++++ b/j3_fixes.mjs
+@@ -3 +3 @@
+-import { fileFailureData } from "./feedback.mjs";
++import { fileFailureData, directoryFailure, emptySearchResult } from "./feedback.mjs";
+@@ -64,0 +65,2 @@
++  "files.list": " Look for PATH_NOT_FOUND in reason_code for a missing directory. Check the hint for optional .obsidian settings.",
++  "notes.search_rg": " A clean ripgrep exit 1 returns ok=true and match_count=0. Check stderr and truncated before assuming a complete search.",
+@@ -211,0 +214,3 @@
++      if (t.name === "files.list" && typeof next.description === "string") {
++        next = { ...next, description: next.description.replace("A missing path is FILE_NOT_FOUND.", "A missing directory is PATH_NOT_FOUND.") };
++      }
+@@ -355,0 +361,5 @@
++  if (name === "files.list" && (typeof args.path !== "string" || !args.path.trim() || args.path.includes("\0"))) {
++    return makeErrorResult({
++      error_code: "INVALID_ARGUMENTS", field: "path", message: "Provide a nonblank directory path without NUL characters."
++    }, args);
++  }
+@@ -595,0 +606,4 @@
++  if (name === "files.list") {
++    const failure = directoryFailure(args, err);
++    if (failure) return makeErrorResult(failure, args);
++  }
+@@ -711,6 +725,7 @@
+-  // Item ⑬: files.search / notes.search_rg with rg exit_code 1 and empty stderr => normal 0-match success!
+-  if ((name === "files.search" || name === "notes.search_rg") && next.exit_code === 1 && String(next.program || "").includes("rg") && !String(next.stderr || "").trim()) {
+-    next.ok = true;
+-    next.matches = Array.isArray(next.matches) ? next.matches : [];
+-    next.match_count = next.matches.length;
+-    isError = false;
++  if ((name === "files.search" || name === "notes.search_rg") &&
++      typeof next.exit_code === "number" && next.exit_code !== 0) {
++    const zero = emptySearchResult(name, result);
++    if (zero) return zero;
++    next.ok = false;
++    next.error_code = next.error_code || next.reason_code || next.source_error_code || "NON_ZERO_EXIT";
++    isError = true;

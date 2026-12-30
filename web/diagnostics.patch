@@ -1,0 +1,12 @@
+--- a/j3_fixes.mjs
++++ b/j3_fixes.mjs
+@@ -31 +31,2 @@
+-  "gateway.audit.limit": "Maximum number of audit records to return.",
++  "gateway.audit.limit": "Maximum records to return, from 1 to 200 inclusive.",
++  "gateway.audit.request_id": "Use a lowercase version 4 UUID from a trace with audit_recorded=true.",
+@@ -34 +35 @@
+-  "gateway.audit.outcome": "Filter audit records by outcome (e.g. ok, error).",
++  "gateway.audit.outcome": "Filter by ok, error, denied or approval_pending.",
+@@ -70 +71 @@
+-  "browser.lightpanda": " --wait-ms can expire before the first HTTP response. A fetch with http_status 0 is incomplete.",
++  "browser.lightpanda": " --wait-ms can expire before the first HTTP response. A fetch with http_status 0 or an empty HTML dump is incomplete.",

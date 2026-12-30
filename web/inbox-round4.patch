@@ -1,0 +1,109 @@
+--- a/j3_fixes.mjs
++++ b/j3_fixes.mjs
+@@ -65,2 +65,7 @@
+ const TARGET_NOTES = {
++  "link.bt": " Omitting action sends bt.status to the phone.",
++  "link.ui": " Omitting action sends ui.status to the phone.",
++  "link.music": " Omitting action sends music.status to the phone.",
++  "link.transfer": " Omitting action sends transfer.describe to the phone.",
++  "notes.search_omnisearch": " limit 1–50. total_count covers the plugin response only. Use next_offset with the same query to read the remainder. For a vault-wide text search use notes.search_rg.",
+   "search.web": " query is the search text. target_region chooses the market. egress_require constrains egress. fallback=deny pins a route. min_results is an integer threshold of at least 1.",
+@@ -215,3 +220,7 @@
+           }
+-          if (SIZE_CAPPED_NOTES_TOOLS.has(t.name) && !Object.hasOwn(props, "limit")) {
++          if (t.name === "notes.search_omnisearch") {
++            props.limit = {type:"integer",minimum:1,maximum:50,description:"Page size within the plugin response (1–50, default 50)."};
++            props.offset = {type:"integer",minimum:0,maximum:49,description:"Use next_offset with the same query to continue within this response."};
++            propsChanged = true;
++          } else if (SIZE_CAPPED_NOTES_TOOLS.has(t.name) && !Object.hasOwn(props, "limit")) {
+             props.limit = {
+@@ -230,2 +239,13 @@
+         if (schemaChanged) next = { ...next, inputSchema: schema };
++      }
++      if (t.name === "wiki.sources" && typeof next.description === "string") {
++        next = { ...next, description: next.description.replace("Use an empty path only for the vault root.", 'Use "." for the vault root.') };
++      }
++      if (t.name === "files.read") {
++        const schema = next.outputSchema, field = schema?.properties?.encoding_lossy;
++        if (typeof field?.description === "string" && field.description.includes("Omitted for clean text and mode=info.")) {
++          const description = field.description.replace("Omitted for clean text and mode=info.", "False for clean text. Omitted for mode=info.");
++          const properties = { ...schema.properties, encoding_lossy: { ...field, description } };
++          next = { ...next, outputSchema: { ...schema, properties } };
++        }
+       }
+@@ -344,3 +364,3 @@
+     }
+-    if (!args.target_pc.startsWith("JOONS-")) {
++    if (!/^JOONS-/i.test(args.target_pc)) {
+       return makeErrorResult({
+@@ -359,2 +379,3 @@
+     if (SIZE_CAPPED_NOTES_TOOLS.has(name) && !allowedFields.includes("limit")) allowedFields.push("limit");
++    if (name === "notes.search_omnisearch" && !allowedFields.includes("offset")) allowedFields.push("offset");
+     const unknownFields = Object.keys(args).filter(k => !allowedFields.includes(k));
+@@ -481,5 +502,4 @@
+       return makeErrorResult({
+-        error_code: "INVALID_ARGUMENTS",
++        error_code: typeof args.path === "string" ? "INVALID_PATH" : "INVALID_ARGUMENTS",
+         field: "path",
+-        received: args.path ?? null,
+         message: "files.du requires a non-empty path.",
+@@ -565,3 +585,4 @@
+     if (args.tag !== undefined) {
+-      if (typeof args.tag !== "string" || args.tag.length < 1 || args.tag.length > 128) {
++      const length = typeof args.tag === "string" ? Array.from(args.tag).length : null;
++      if (length === null || length < 1 || length > 128 || !args.tag.isWellFormed()) {
+         return makeErrorResult({
+@@ -569,5 +590,5 @@
+           field: "tag",
+-          received_length: typeof args.tag === "string" ? args.tag.length : null,
++          received_length: length,
+           allowed_length: "1..128",
+-          message: "Invalid tag length. tag must be a string between 1 and 128 characters.",
++          message: "tag must contain 1 to 128 Unicode code points.",
+         }, args);
+@@ -590,3 +611,6 @@
+       : DEFAULT_NOTES_LIMIT;
+-    if (!upstreamSchema?.properties || !Object.hasOwn(upstreamSchema.properties, "limit")) {
++    if (name === "notes.search_omnisearch") {
++      delete forwardArgs.offset;
++      delete forwardArgs.limit;
++    } else if (!upstreamSchema?.properties || !Object.hasOwn(upstreamSchema.properties, "limit")) {
+       delete forwardArgs.limit;
+@@ -969,14 +993,26 @@
+       if (parsedArr) {
+-        const total = parsedArr.items.length;
+-        let sliced = parsedArr.items.slice(0, lim);
+-        let didTruncate = parsedArr.upstreamTruncated || total > sliced.length || Boolean(next.truncated);
+-        while (sliced.length > 1 && Buffer.byteLength(JSON.stringify({ ...next, stdout: JSON.stringify(sliced) }), "utf8") > MAX_RESULT_BYTES) {
+-          sliced = sliced.slice(0, sliced.length - 1);
+-          didTruncate = true;
++        const omni = name === "notes.search_omnisearch";
++        const offset = omni ? args.offset ?? 0 : 0;
++        const count = parsedArr.items.length;
++        const total = Number.isSafeInteger(next.total) && next.total >= count ? next.total : count;
++        const truncated = Boolean(next.truncated) || parsedArr.upstreamTruncated;
++        const sliced = parsedArr.items.slice(offset, offset + lim);
++        next.total_count = total;
++        next.limit = lim;
++        if (omni) {
++          next.total_count_scope = "provider_response";
++          next.provider_limit_reached = count >= 50;
++          next.offset = offset;
+         }
+-        next.stdout = JSON.stringify(sliced);
+-        next.total_count = total;
+-        next.returned_count = sliced.length;
+-        next.limit = lim;
+-        next.truncated = didTruncate;
++        for (;;) {
++          next.stdout = JSON.stringify(sliced);
++          next.returned_count = sliced.length;
++          next.truncated = truncated || offset + sliced.length < total;
++          if (omni) next.next_offset = offset + sliced.length < count ? offset + sliced.length : null;
++          if (Buffer.byteLength(JSON.stringify(next), "utf8") <= MAX_RESULT_BYTES) break;
++          if (sliced.length <= 1) return makeErrorResult({
++            error_code:"RESULT_TOO_LARGE", message:"A single item exceeds the response limit. Narrow the search.",
++          },args);
++          sliced.pop();
++        }
+         changed = true;
